@@ -1,0 +1,15 @@
+#!/bin/bash
+# Array job over a task file (one command per line). Submit with, e.g.:
+#   N=$(wc -l < tasks.txt); qsub -J 1-$N -v TASKFILE=tasks.txt handoff/jobs/pbs_array.pbs
+#PBS -N pg-committor
+#PBS -l select=1:ncpus=1:mem=2gb      # EDIT ncpus to match --workers in the commands
+#PBS -l walltime=12:00:00             # EDIT
+#PBS -j oe
+###PBS -q cpu                          # EDIT
+###PBS -A YOUR_ACCOUNT                 # EDIT
+set -euo pipefail
+cd "${PBS_O_WORKDIR:-.}"
+# module purge; module load anaconda3          # EDIT
+eval "$(conda shell.bash hook)"; conda activate "${ENV_NAME:-pathgennie-committor}"
+export OMP_NUM_THREADS=1
+bash handoff/jobs/run_task.sh "$TASKFILE" "$PBS_ARRAY_INDEX"
