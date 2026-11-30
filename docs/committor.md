@@ -334,7 +334,13 @@ Caveats that cut the other way:
 * All of M2 and M3b used one reference set, repeatedly. It is now a development set; a
   claim needs a fresh test set drawn after the protocol is frozen.
 
-## Known limits
+## Next phase
+
+The cluster phase is planned in `handoff/HANDOFF.md`, with frozen protocols in
+`handoff/PREREGISTRATION.md`: PathGennie is evaluated as a generator of shooting points
+for committor learning, against alternatives at equal MD cost, on a sealed test set
+drawn from the transition-path ensemble.
+
 ## Known limits
 
 * **Velocities.** Trials start with fresh Maxwell-Boltzmann velocities and the network
