@@ -10,7 +10,7 @@ import argparse
 
 import numpy as np
 
-from pathrefinement.string import LangevinSampler, MeanForceString, SwarmString, path_distance, perpendicular, reparametrize
+from pathrefinement.string import LangevinSampler, MeanForceString, SwarmString, path_distance, reparametrize
 
 A = np.array([-200.0, -100.0, -170.0, 15.0]); a = np.array([-1.0, -1.0, -6.5, 0.7]); b = np.array([0.0, 0.0, 11.0, 0.6])
 c = np.array([-10.0, -10.0, -6.5, 0.7]); X0 = np.array([1.0, 0.0, -0.5, -1.0]); Y0 = np.array([0.0, 0.5, 1.5, 1.0])
@@ -24,11 +24,12 @@ def gradient(z):
     return SCALE * np.stack([(e * (2 * a * x + b * y)).sum(-1), (e * (b * x + 2 * c * y)).sum(-1)], axis=-1)
 
 
-def reference(n=200, steps=40000, h=5e-5):
-    """Minimum-energy path by a zero-temperature string (steepest descent + reparametrisation)."""
+def reference(n=400, steps=60000, h=5e-5):
+    """Minimum-energy path by a zero-temperature simplified string: steepest descent + reparametrisation, without
+    projection (a projected update with central-difference tangents leaves wiggles at this many images)."""
     p = np.linspace(MIN_A, MIN_B, n)
     for _ in range(steps):
-        p = reparametrize(p - h / SCALE * perpendicular(gradient(p), p))
+        p = reparametrize(p - h / SCALE * gradient(p))
     return p
 
 
