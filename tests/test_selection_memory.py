@@ -4,6 +4,7 @@ The dynamics stay unbiased; only the choice among trials changes."""
 from __future__ import annotations
 
 import json
+import warnings
 
 import numpy as np
 import pytest
@@ -94,16 +95,49 @@ def test_trial_log_carries_the_penalties(tmp_path):
     assert len(rows[0]["penalties"]) == 4 and all(p >= 0 for p in rows[0]["penalties"])
 
 
-def test_resume_rebuilds_the_memory_from_saved_frames_and_warns(tmp_path):
-    """The counts are not in the checkpoint: a resumed run refills them from the saved frames and says so."""
-    pytest.importorskip("h5py")
+def _resume_case(tmp_path, drop_side_file, **kw):
     ck = str(tmp_path / "ck.h5")
+    run = dict(tau1=2, tau2=3, max_trial=4, save_freq=1, checkpoint_path=ck, checkpoint_freq=1)
     eng = _engine()
-    _driver(eng, SelectionMemory(X0, cell=0.1, weight=0.1)).run(
-        eng.create_handle([0, 0, 0]), tau1=2, tau2=3, max_trial=4, max_cycle=3, save_freq=1,
-        checkpoint_path=ck, checkpoint_freq=1)
-    eng = _engine(); mem = SelectionMemory(X0, cell=0.1, weight=0.1)
-    with pytest.warns(RuntimeWarning, match="not checkpointed"):
-        _driver(eng, mem).run(eng.create_handle([0, 0, 0]), tau1=2, tau2=3, max_trial=4, max_cycle=5, save_freq=1,
-                              checkpoint_path=ck, checkpoint_freq=1)
-    assert mem.total >= 3 + 2                        # refilled from the saved frames, then two more cycles
+    _driver(eng, SelectionMemory(X0, cell=0.01, weight=0.1), **kw).run(eng.create_handle([0, 0, 0]), max_cycle=3, **run)
+    if drop_side_file:
+        (tmp_path / "ck.h5.memory.json").unlink()
+    eng = _engine(); mem = SelectionMemory(X0, cell=0.01, weight=0.1)
+    return mem, lambda: _driver(eng, mem, **kw).run(eng.create_handle([0, 0, 0]), max_cycle=5, **run)
+
+
+def _uninterrupted(**kw):
+    eng = _engine(); mem = SelectionMemory(X0, cell=0.01, weight=0.1)
+    _driver(eng, mem, **kw).run(eng.create_handle([0, 0, 0]), tau1=2, tau2=3, max_trial=4, max_cycle=5, save_freq=1)
+    return mem
+
+
+@pytest.mark.parametrize("kw", [{}, {"save_subframes": True}])
+def test_resume_restores_the_exact_counts(tmp_path, kw):
+    """Review, 13 Dec 2026: a resumed run must see the counts of an uninterrupted one (start kept, no double count)."""
+    pytest.importorskip("h5py")
+    mem, resume = _resume_case(tmp_path, drop_side_file=False, **kw)
+    with warnings.catch_warnings():
+        warnings.filterwarnings("error", message=".*selection memory.*")
+        resume()
+    ref = _uninterrupted(**kw)
+    assert mem.counts == ref.counts and mem.total == ref.total
+
+
+def test_resume_without_the_side_file_rebuilds_and_warns(tmp_path):
+    pytest.importorskip("h5py")
+    mem, resume = _resume_case(tmp_path, drop_side_file=True)
+    with pytest.warns(RuntimeWarning, match="rebuilt from the"):
+        resume()
+    ref = _uninterrupted()
+    assert mem.total == ref.total - 1                    # the start structure is not among the saved frames
+    assert sum(mem.counts.values()) == mem.total
+
+
+def test_bad_weight_cell_and_features_are_refused():
+    with pytest.raises(ValueError):
+        SelectionMemory(X0, cell=0.1, weight=float("nan"))
+    with pytest.raises(ValueError):
+        SelectionMemory(X0, cell=[0.1, 0.1], weight=0.1).add([[0.1, 0, 0]])
+    with pytest.raises(ValueError):
+        SelectionMemory(lambda c: np.array([np.nan]), cell=0.1, weight=0.1).add([[0.1, 0, 0]])

@@ -16,8 +16,9 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `SelectionMemory(features, cell, weight)` counts committed anchors per grid cell of a feature space; with it the
   softmax selection uses `metric - weight * ln(1 + n)` for each trial, n = anchors already in the trial end's cell.
   The start and every committed anchor are added. Dynamics are unbiased. Softmax only (`first_accept` with memory
-  raises). The trial log gains `penalties`. Default `memory=None` leaves the driver unchanged. The counts are not
-  checkpointed: a resumed run rebuilds them from the saved frames and warns. Tests: `tests/test_selection_memory.py`. Background and the molecular test: phaseX/TS3, phaseX/TS6.
+  raises). The trial log gains `penalties`. Default `memory=None` leaves the driver unchanged. The counts are
+  written to `<checkpoint>.memory.json` with every checkpoint and restored on resume (without that file they are
+  rebuilt approximately from the saved frames, with a warning). Tests: `tests/test_selection_memory.py`. Background and the molecular test: phaseX/TS3, phaseX/TS6.
 
 ### Changed
 - **`search/rrt.py`: RRT-Connect after a stress test** (27 Nov 2026; Mueller-Brown surface at kT = 1 with 22 kT
@@ -30,7 +31,10 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   300 000; `max_iter` optional) and the result reports `calls`, `join_gap`, `join_barrier`, `connect_tol`,
   `rejected_joins`, `join_index` and both trees. Default `n_expand` 2 (was 8). The two trees draw from independent
   random streams (the second used `seed + 1`). New: `min_node_dist`, `suggest_tau1`, and the target rules
-  `target_mode="local"` and `partner_bias` (`RRT.pick`). **Results for a given seed differ from earlier versions**,
+  `target_mode="local"` and `partner_bias` (`RRT.pick`). **Behaviour changes for existing callers:** the single-tree `RRT` also defaults to `n_expand` 2 (was 8); an
+  unchanged `rrt_connect` call that does not join now runs to 300 000 force calls (was 200 iterations), so set
+  `max_calls` for expensive engines; `connect_tol` is a join-space tolerance tested on every node; `RRT.build` uses
+  `RRT.pick`, so `target_mode` and `partner_bias` apply there too. **Results for a given seed differ from earlier versions**,
   and `rrt_connect` without `x_fn` now warns. Tests: 18 in `tests/test_rrt.py`.
 
 ## [2.0.0] - 2026-08-02

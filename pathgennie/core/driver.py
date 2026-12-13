@@ -120,6 +120,28 @@ class PathGennieDriver:
         cv = np.asarray(self.progress.project(coords, cycle=cycle), dtype=float)
         return cv, float(self.progress.metric(cv))
 
+    def _restore_memory(self, checkpoint_path, cycle: int, trajectory) -> bool:
+        """Restore the selection memory on resume. The counts are in ``<checkpoint>.memory.json``, written with every
+        checkpoint. Without a side file of the same cycle they are rebuilt from the saved frames, which is only an
+        approximation (the start is missing, frames exist every save_freq cycles only, and subframes count too)."""
+        import os
+        side = f"{checkpoint_path}.memory.json"
+        if os.path.exists(side):
+            with open(side) as fh:
+                state = json.load(fh)
+            if int(state.get("cycle", -1)) == int(cycle):
+                self.memory.load_state(state)
+                return True
+        for frame in trajectory:
+            self.memory.add(frame)
+        warnings.warn(
+            f"Resuming with a selection memory but without its side file for cycle {cycle} ({side}): the counts were "
+            f"rebuilt from the {len(trajectory)} saved frames. They miss the start structure and unsaved cycles, and "
+            "count subframes, so the penalties differ from an uninterrupted run.",
+            RuntimeWarning, stacklevel=3,
+        )
+        return True
+
     def run(
         self,
         initial_handle: Handle,
@@ -159,6 +181,7 @@ class PathGennieDriver:
             )
         ckpt_freq = self.checkpoint_freq if checkpoint_freq is None else max(0, int(checkpoint_freq))
         start_cycle = 0
+        resumed_memory = False
 
         trajectory: List[np.ndarray] = []
         metric_history: List[float] = []
@@ -180,15 +203,7 @@ class PathGennieDriver:
                 if len(ckpt["metric_history"]) > 0:
                     metric_history = list(ckpt["metric_history"])
                 if self.memory is not None:
-                    # The memory counts are not stored in the checkpoint. Rebuild them from the saved frames (every
-                    # save_freq-th committed anchor; subframes add counts when save_subframes is on) and say so.
-                    for frame in trajectory:
-                        self.memory.add(frame)
-                    warnings.warn(
-                        "Resuming with a selection memory: its counts are not checkpointed and were rebuilt from the "
-                        f"{len(trajectory)} saved frames, so the penalties differ from an uninterrupted run.",
-                        RuntimeWarning, stacklevel=2,
-                    )
+                    resumed_memory = self._restore_memory(checkpoint_path, ckpt["cycle"], trajectory)
                 if self.verbosity:
                     print(f"Resuming from checkpoint at cycle {start_cycle} (loaded {len(trajectory)} frames)")
             else:
@@ -201,7 +216,7 @@ class PathGennieDriver:
             anchor_coords = self.engine.get_coords(anchor)
             anchor_cv, anchor_metric = self._evaluate(anchor_coords, cycle=0)
             storage = None
-        if self.memory is not None:
+        if self.memory is not None and not resumed_memory:
             self.memory.add(anchor_coords)
 
         def save_frame(coords: np.ndarray, handle: Handle, metric_val: float) -> None:
@@ -494,6 +509,9 @@ class PathGennieDriver:
                     anchor_metric=anchor_metric,
                     metric_history=metric_history,
                 )
+                if self.memory is not None:
+                    with open(f"{checkpoint_path}.memory.json", "w") as fh:
+                        json.dump({"cycle": int(cycle), **self.memory.state()}, fh)
 
             if self.convergence_fn(coords):
                 converged_at = cycle

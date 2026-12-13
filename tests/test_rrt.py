@@ -122,15 +122,47 @@ def test_tolerance_is_measured_when_not_given():
     assert r.success and 0.02 < r.connect_tol < 0.6 and r.join_gap <= r.connect_tol
 
 
-def test_the_two_trees_have_independent_random_streams():
+def test_the_two_trees_have_independent_random_streams(monkeypatch):
     """Before: tree b used seed + 1, so run s shared a stream with run s + 1."""
+    from pathgennie.search import rrt as rrt_mod
+    seen = []
+    init = rrt_mod.RRT.__init__
+
+    def spy(self, *a, **kw):
+        seen.append(kw["seed"]); init(self, *a, **kw)
+
+    monkeypatch.setattr(rrt_mod.RRT, "__init__", spy)
     engine = ToyLangevinEngine(dt=0.005, kT=1.0)
-    got = []
     for s in (0, 1):
         start, goal = _ends(engine)
-        r = rrt_connect(engine, _xy, start, goal, x_fn=_xy, connect_tol=1e-9, executor=SerialExecutor(), seed=s, max_calls=300, **BOX)
-        got.append([t[1].cv.copy() for t in r.trees])
-    assert not np.allclose(got[0][1], got[1][0])                      # tree b of run 0 is not tree a of run 1
+        rrt_connect(engine, _xy, start, goal, x_fn=_xy, connect_tol=1e-9, executor=SerialExecutor(), seed=s, max_calls=300, **BOX)
+    first = [np.random.default_rng(q).integers(2 ** 63) for q in seen]   # tree a, b of run 0; tree a, b of run 1
+    assert len(seen) == 4 and len(set(first)) == 4                       # with seed, seed + 1 two of them coincide
+
+
+def test_a_limit_is_required():
+    engine = ToyLangevinEngine(dt=0.005, kT=1.0)
+    start, goal = _ends(engine)
+    with pytest.raises(ValueError):
+        rrt_connect(engine, _xy, start, goal, x_fn=_xy, executor=SerialExecutor(), seed=0, max_calls=None, **BOX)
+
+
+def test_roots_within_the_tolerance_join_without_any_extension():
+    engine = ToyLangevinEngine(dt=0.005, kT=1.0)
+    start, _ = _ends(engine)
+    near = engine.create_handle(engine.get_coords(start) + 0.01)
+    r = rrt_connect(engine, _xy, start, near, x_fn=_xy, connect_tol=0.1, executor=SerialExecutor(), seed=0, max_calls=10_000, **BOX)
+    assert r.success and r.calls == 0 and r.tree_size == 2
+
+
+def test_nodes_stored_before_the_tolerance_is_known_are_tested_once_it_is():
+    engine = ToyLangevinEngine(dt=0.005, kT=1.0)
+    start, _ = _ends(engine)
+    near = engine.create_handle(engine.get_coords(start) + 1e-4)       # roots far inside any measured tolerance
+    r = rrt_connect(engine, _xy, start, near, x_fn=_xy, executor=SerialExecutor(), seed=0, max_calls=200_000,
+                    tol_samples=6, connect_max_steps=0, **BOX)
+    assert r.success and r.join_gap <= r.connect_tol
+    assert r.tree_size <= 2 + 6                                           # joined as soon as the tolerance existed
 
 
 def test_connect_continues_from_the_best_node_and_stops_at_the_first_failure():

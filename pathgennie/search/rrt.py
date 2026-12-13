@@ -27,7 +27,7 @@ What the stress test of 27 Nov 2026 changed (Mueller-Brown surface, kT = 1, 22 k
 * **CONNECT continues from its best node with patience 1.**  Patience 5 from the last node cost 2.6 times more.
 * **The limit is a force-call budget** (``max_calls``), reported in the result.  One iteration costs 1 to 26 extensions.
 * **Two trials per extension by default.**  One trial was as cheap as eight; more trials bought heat, not speed.
-  The random *explore* move (steps 1 to 4) does the climbing: it restarts from the most advanced stored node.
+  The random *explore* move (steps 1 to 4) does the climbing: it extends the stored node nearest to a random target.
 * **Independent random streams** for the two trees (the second used ``seed + 1``).
 * ``tau1`` near or above the basin relaxation time fails; :func:`suggest_tau1` measures it.
 
@@ -397,8 +397,8 @@ class RRT:
         for _ in range(max_iter):
             if max_calls is not None and self.calls >= max_calls:
                 break
-            q = self.sample_target(goal)
-            new = self.extend(self.nearest(q), q)
+            node, q = self.pick(goal)
+            new = self.extend(node, q)
             if goal is not None and np.linalg.norm(new.cv - goal) <= goal_tol:
                 return RRTResult(True, self.path_to(new), len(self.nodes), new, calls=self.calls)
 
@@ -450,7 +450,8 @@ def rrt_connect(
     configuration (for a molecule :func:`pair_distances`, so that the distance is a dRMSD).  Without ``x_fn`` the
     join is tested in the CV, which joins trees across ridges whenever the CV does not resolve the gap; a warning
     says so.  ``connect_tol=None`` measures the tolerance as the median displacement of the first ``tol_samples``
-    extensions; no join is accepted before that.  With ``energy_fn(coords)`` the energy on the line between the two
+    extensions; no join is accepted before that, and the nodes stored until then are tested once it is known (as are
+    the two roots when ``connect_tol`` is given).  With ``energy_fn(coords)`` the energy on the line between the two
     structures (``interp_fn``, default linear; :func:`kabsch_line` for molecules; ``n_interp`` energies, counted as
     force calls) must not rise more than ``join_barrier`` above the higher end; refused pairs are remembered.
 
@@ -461,6 +462,8 @@ def rrt_connect(
     The search stops at ``max_calls`` force calls (and at ``max_iter`` iterations if given).  ``join_barrier`` is
     in the units of ``energy_fn``.  Returns the joined start -> goal path with the join described in the result.
     """
+    if max_calls is None and max_iter is None:
+        raise ValueError("rrt_connect needs a limit: give max_calls or max_iter")
     if x_fn is None:
         warnings.warn(
             "rrt_connect: no x_fn given, so the join is tested in the collective variable. Two trees can then be "
@@ -499,14 +502,14 @@ def rrt_connect(
         for j in np.argsort(d)[:max(1, int(join_candidates))]:
             if d[j] > tol:
                 break
-            key = (tree is tree_a, new.id, int(j))
+            key = (new.id, int(j)) if tree is tree_a else (int(j), new.id)      # (node of a, node of b)
             if key in state["rejected"]:
                 continue
             barrier = None
             if energy_fn is not None:
                 barrier = line_barrier(energy_fn, new.coords, other.nodes[int(j)].coords, n_interp=n_interp, interp_fn=interp_fn)
                 state["extra"] += int(n_interp)
-                if barrier >= join_barrier:
+                if barrier > join_barrier:
                     state["rejected"].add(key)
                     continue
             state["found"] = (tree, new, other.nodes[int(j)], float(d[j]), barrier)
@@ -527,6 +530,18 @@ def rrt_connect(
     def spent() -> bool:
         return max_calls is not None and calls() >= max_calls
 
+    def scan_existing() -> bool:
+        """Test every stored node once: the roots, and the nodes stored before the tolerance was known."""
+        state["scanned"] = True
+        for tree in (tree_a, tree_b):
+            for node in list(tree.nodes):
+                if try_join(tree, node):
+                    return True
+        return False
+
+    if state["tol"] is not None and scan_existing():
+        return result(True)
+
     a, b = tree_a, tree_b
     it = 0
     while not spent() and (max_iter is None or it < max_iter):
@@ -534,6 +549,8 @@ def rrt_connect(
         node, q = a.pick()
         a_new = a.extend(node, q)
         if try_join(a, a_new):
+            return result(True)
+        if not state.get("scanned") and tolerance() is not None and scan_existing():
             return result(True)
 
         # A short CONNECT of the other tree toward the new node: from the best node, patience 1 by default.
