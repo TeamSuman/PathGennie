@@ -10,10 +10,11 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Optional cost controls for `PathRefiner.refine`** (PG-001), all off by default:
   `max_total_evals` (stop cleanly, return the best path so far, `budget_hit=True`),
   `max_walker_evals` (per-walker cap) and `stall_steps`/`stall_tol` (drop walkers
-  whose progress `s` along the current path has not improved by `stall_tol` for that
-  many MD steps). Evaluations are MD steps, counted by `OpenMMEngine.steps_run`, and
+  whose progress `s` along the current path has not improved by `stall_tol` within that
+  many force evaluations, discarded trial segments included). Evaluations are MD steps, counted by `OpenMMEngine.steps_run`, and
   are exposed as `RefinementResult.n_evals` / `n_walkers_stalled`. Caps are not
-  overshot by the built-in walker; injected samplers may return `(traj, n_evals)`.
+  overshot by the built-in walker; an injected sampler may overshoot (it can only be
+  stopped between walkers) and should return `(traj, n_evals)` to be charged accurately.
 - **Serial trial scheme** (`pathgennie.scheme: serial`). The probe-until-accepted
   cycle of the original PathGennie (0.0.0) is back as an option next to the default
   parallel swarm: samplers are run from the anchor until one beats the record (best
@@ -37,7 +38,8 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   imports torch lazily (only when `EnsemblePathRefinerFast` is built) and a pure-NumPy
   twin, `EnsemblePathRefinerNumpy` (same model and loss, hand-written Adam/backprop),
   is selected by `PathRefinementConfig.nn_backend = "auto" | "numpy" | "torch"`
-  (`auto`: torch if installed, else NumPy). `make_ensemble_refiner()` is the factory.
+  (`auto`: torch if `import torch` succeeds, else NumPy; use `nn_backend="numpy"` when
+  torch would crash the process, e.g. PLUMED + libtorch). `make_ensemble_refiner()` is the factory.
 - **Seeded OpenMM runs no longer rebuild the Context per trial** (PG-007). The
   per-segment `Context.reinitialize` made seeded runs ~10x slower than unseeded ones
   and did not actually re-seed the thermostat (the checkpoint restores the RNG

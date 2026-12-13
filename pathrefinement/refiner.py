@@ -49,8 +49,9 @@ class PathRefinementConfig:
     # max_walker_evals: cap on one walker; it stops (keeping its partial trajectory)
     #   before a PathGennie cycle that would exceed it.
     # stall_steps: drop a walker whose progress s (position along the current path,
-    #   0 -> 1) has not improved by more than ``stall_tol`` for this many MD steps;
-    #   its trajectory is discarded. Checked once per PathGennie cycle.
+    #   0 -> 1) has not improved by more than ``stall_tol`` within this many force
+    #   evaluations, counting every MD step including discarded trial segments (not
+    #   only committed steps); its trajectory is discarded. Checked once per cycle.
     # The caps are enforced exactly for the built-in OpenMM walker; an injected
     # ``sampler`` is charged what it reports (return ``(traj, n_evals)``) or else an
     # estimate of len(traj) cycles, and can only be stopped between walkers.
@@ -82,7 +83,9 @@ class RefinementResult:
             **{f"iter_{i}": p for i, p in enumerate(self.path_history)},
         )
         with open(os.path.join(directory, "metadata.json"), "w") as f:
-            json.dump(self.metadata, f, indent=2)
+            json.dump({**self.metadata, "n_evals": self.n_evals,
+                       "budget_hit": self.budget_hit,
+                       "n_walkers_stalled": self.n_walkers_stalled}, f, indent=2)
         if self.timing:
             with open(os.path.join(directory, "timing.json"), "w") as f:
                 json.dump(self.timing, f, indent=2)
@@ -264,9 +267,11 @@ class PathRefiner:
         """Run n_trajectories walkers, either serially or in parallel.
 
         ``budget`` (evaluations left) limits what the walkers may spend; walkers
-        that would not fit are skipped. Spending is added to ``self.n_evals`` and
-        stalled walkers to ``self.n_stalled``; ``self.budget_exhausted`` is set when
-        walkers were skipped or capped because of the budget.
+        that would not fit are skipped. Each walker still to run gets an equal share
+        (``remaining // walkers_left``) of what is left, so the result does not depend
+        on ``n_workers``. Spending is added to ``self.n_evals`` and stalled walkers to
+        ``self.n_stalled``; ``self.budget_exhausted`` is set only when walkers were
+        skipped because the remaining budget could not fund one full cycle each.
         """
         cfg = self.config
         n = cfg.n_trajectories
@@ -285,7 +290,7 @@ class PathRefiner:
             # a spawned Pool, so walkers are collected serially here. Charged what the
             # sampler reports via ``(traj, n_evals)``, else len(traj) cycles.
             for i in range(n):
-                if left[0] is not None and left[0] <= 0:
+                if left[0] is not None and left[0] < cycle_cost:
                     self.budget_exhausted = True
                     break
                 r = self.sampler(path_cv, start_pt, it_seed + i)
@@ -316,7 +321,15 @@ class PathRefiner:
                 if traj is not None:
                     out.append(traj)
 
-        chunk = 1 if n_workers <= 1 else n_workers
+        # Serial: one walker at a time. Parallel with a budget: waves of n_workers so
+        # each wave sees what the previous one spent. Parallel without a budget: one
+        # map over all walkers (no barrier between waves).
+        if n_workers <= 1:
+            chunk = 1
+        elif budget is None:
+            chunk = n
+        else:
+            chunk = n_workers
         pool = None
         if n_workers > 1:
             ctx = multiprocessing.get_context("spawn")  # 'spawn' is safe with CUDA
@@ -325,7 +338,7 @@ class PathRefiner:
             for lo in range(0, n, chunk):
                 idxs = list(range(lo, min(lo + chunk, n)))
                 rem = remaining()
-                share = None if rem is None else rem // len(idxs)
+                share = None if rem is None else rem // (n - lo)
                 if share is not None and share < cycle_cost:
                     self.budget_exhausted = True
                     break
@@ -357,17 +370,19 @@ class PathRefiner:
         n_workers_actual = min(self.config.n_workers, self.config.n_trajectories)
         converged = False
         budget_hit = False
-        it = -1
+        n_run = 0
+        cycle_cost = (self.config.pathgennie_max_trial * self.config.pathgennie_tau1
+                      + self.config.pathgennie_tau2)
         self.n_evals = 0
         self.n_stalled = 0
         self.budget_exhausted = False
         total = self.config.max_total_evals
 
         for it in range(self.config.n_iterations):
-            if total is not None and self.n_evals >= total:
-                budget_hit = True
-                it -= 1  # this iteration did not run
+            if total is not None and total - self.n_evals < cycle_cost:
+                budget_hit = True  # not enough left for even one cycle: do not start
                 break
+            n_run += 1
             if self.config.verbosity > 0:
                 print(f"--- Iteration {it + 1}/{self.config.n_iterations} "
                       f"[{n_workers_actual} worker(s)] ---")
@@ -462,7 +477,7 @@ class PathRefiner:
             refined_path=current_path,
             path_history=path_history,
             converged=converged,
-            n_iterations_run=it + 1,
+            n_iterations_run=n_run,
             metadata=asdict(self.config),
             timing=per_iter_times,
             n_evals=self.n_evals,

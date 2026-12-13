@@ -131,3 +131,77 @@ def test_injected_sampler_budget_between_walkers():
     cfg = _cfg(n_trajectories=5, n_iterations=1, max_total_evals=2500)
     res = PathRefiner(None, cfg, sampler=sampler).refine(path)
     assert len(calls) == 3 and res.budget_hit and res.n_evals == 3000
+
+
+class _FakePool:
+    maps = []
+
+    def __init__(self, processes=None):
+        pass
+
+    def map(self, fn, args):
+        _FakePool.maps.append(len(args))
+        return [fn(a) for a in args]
+
+    def close(self):
+        pass
+
+    def join(self):
+        pass
+
+
+def _collect_caps(monkeypatch, n_workers, budget, n=5):
+    import pathrefinement.refiner as rmod
+    caps = []
+
+    def fake_walker(args):
+        caps.append(args[6])
+        return None, CYCLE * 2, False  # spends two cycles each
+
+    class _Ctx:
+        Pool = _FakePool
+
+    monkeypatch.setattr(rmod, "_run_walker", fake_walker)
+    monkeypatch.setattr(rmod.multiprocessing, "get_context", lambda *_: _Ctx)
+    _FakePool.maps = []
+    path, mb = _path()
+    cfg = _cfg(n_trajectories=n, n_workers=n_workers)
+    ref = PathRefiner(mb, cfg)
+    cv = PathCV(path[:, None, :], enforce_equidistance=False, normalize_output=True)
+    ref._collect_trajectories(cv, path[0], 0, budget=budget)
+    return caps, list(_FakePool.maps), ref
+
+
+def test_parallel_without_budget_is_a_single_map(monkeypatch):
+    _, maps, _ = _collect_caps(monkeypatch, n_workers=2, budget=None)
+    assert maps == [5]
+
+
+def test_budget_split_does_not_depend_on_n_workers(monkeypatch):
+    serial, _, _ = _collect_caps(monkeypatch, n_workers=1, budget=1000)
+    par, maps, _ = _collect_caps(monkeypatch, n_workers=1 + 1, budget=1000)
+    # serial: remaining // walkers_left, one walker at a time
+    assert serial == [1000 // 5, (1000 - 20) // 4, (1000 - 40) // 3, (1000 - 60) // 2, 1000 - 80]
+    assert maps == [2, 2, 1]
+    assert par[0] == par[1] == 1000 // 5      # first wave: equal share of all walkers left
+    assert par[2] == par[3] == (1000 - 40) // 3
+
+
+def test_no_empty_iteration_counted_when_budget_runs_out():
+    path, mb = _path()
+    free = PathRefiner(mb, _cfg()).refine(path)
+    # Enough for roughly the first iteration only.
+    res = PathRefiner(mb, _cfg(max_total_evals=free.n_evals // 2 + 1)).refine(path)
+    assert res.budget_hit and res.n_iterations_run >= 1
+    assert res.n_iterations_run == len(res.path_history) - 1  # every counted iteration ran
+    res0 = PathRefiner(mb, _cfg(max_total_evals=CYCLE - 1)).refine(path)
+    assert res0.n_iterations_run == 0
+
+
+def test_save_writes_budget_fields(tmp_path):
+    import json
+    path, mb = _path()
+    res = PathRefiner(mb, _cfg(max_total_evals=CYCLE - 1)).refine(path)
+    res.save(str(tmp_path))
+    meta = json.loads((tmp_path / "metadata.json").read_text())
+    assert meta["n_evals"] == 0 and meta["budget_hit"] is True and meta["n_walkers_stalled"] == 0
