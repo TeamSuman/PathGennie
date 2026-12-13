@@ -5,7 +5,7 @@ import numpy as np
 import tqdm
 
 # from pathref import EnsemblePathRefiner
-from .ensemblerefiner import EnsemblePathRefinerFast
+from .ensemblerefiner import make_ensemble_refiner
 from .pathcv import PathCV
 from pathgennie.backends.openmm import PathGennieMD
 from .principal_curve import PrincipalCurve
@@ -112,7 +112,8 @@ class PathGennieIterativeLearner:
     def _refine_ensemble(self, smooth_paths):
         self._log("Refining ensemble paths...", 2)
 
-        refiner = EnsemblePathRefinerFast(
+        refiner = make_ensemble_refiner(
+            backend="auto",
             hidden_dim=512,
             device=self.device,
         )

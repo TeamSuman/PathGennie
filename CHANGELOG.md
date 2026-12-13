@@ -26,6 +26,11 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   rebuilt or reinitialised per segment.
 
 ### Fixed
+- **Path refinement no longer requires torch** (PG-004). `pathrefinement.ensemblerefiner`
+  imports torch lazily (only when `EnsemblePathRefinerFast` is built) and a pure-NumPy
+  twin, `EnsemblePathRefinerNumpy` (same model and loss, hand-written Adam/backprop),
+  is selected by `PathRefinementConfig.nn_backend = "auto" | "numpy" | "torch"`
+  (`auto`: torch if installed, else NumPy). `make_ensemble_refiner()` is the factory.
 - **Seeded OpenMM runs no longer rebuild the Context per trial** (PG-007). The
   per-segment `Context.reinitialize` made seeded runs ~10x slower than unseeded ones
   and did not actually re-seed the thermostat (the checkpoint restores the RNG

@@ -12,10 +12,8 @@ import numpy as np
 from .pathcv import PathCV
 # Type-only: potentials.py imports OpenMM, and refinement itself does not need it.
 # Kept out of the runtime import graph so AMBER/GROMACS (hence QM/MM) can refine.
-# ensemblerefiner imports torch at module scope, and torch is an optional extra
-# ([ml]), so it is imported lazily for the same reason: constructing a
-# PathRefiner, injecting a sampler and collecting trajectories must not require
-# it. Only the NN consensus step inside refine() genuinely needs torch.
+# ensemblerefiner itself is torch-free at import; the consensus step uses torch
+# only if it is installed (nn_backend="auto"/"torch"), else a NumPy fallback.
 if TYPE_CHECKING:  # pragma: no cover
     from .potentials import Potential2D
 from .principal_curve import PrincipalCurve
@@ -36,6 +34,8 @@ class PathRefinementConfig:
     nn_epochs: int = 2000
     nn_hidden_dim: int = 128
     device: str = "cpu"
+    # Consensus-network backend: "auto" (torch if installed, else NumPy), "numpy", "torch".
+    nn_backend: str = "auto"
     verbosity: int = 1
     # --- Parallel walker settings ---
     n_workers: int = 1   # Number of parallel worker processes (1 = serial)
@@ -299,10 +299,11 @@ class PathRefiner:
                 print("  Training NN refiner...")
 
             t1 = time.perf_counter()
-            from .ensemblerefiner import EnsemblePathRefinerFast
+            from .ensemblerefiner import make_ensemble_refiner
 
-            refiner = EnsemblePathRefinerFast(
-                hidden_dim=self.config.nn_hidden_dim, device=self.config.device
+            refiner = make_ensemble_refiner(
+                backend=self.config.nn_backend,
+                hidden_dim=self.config.nn_hidden_dim, device=self.config.device,
             )
 
             # Format for EnsemblePathRefinerFast: (T, N, D)
