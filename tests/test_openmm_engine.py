@@ -302,3 +302,36 @@ def test_seeded_trials_reuse_context_and_are_reproducible(integrator, monkeypatc
     assert not np.allclose(a[1], a[2])
     if integrator == "verlet":
         np.testing.assert_allclose(a[0], a[3])       # pure function of (state, seed)
+
+
+def _clone_seeds(engine):
+    return [c.getIntegrator().getRandomNumberSeed() for c in engine._contexts]
+
+
+def test_clone_seeds_distinct_and_deterministic_single_device():
+    def seeds():
+        e = OpenMMEngine(_build_reference_simulation("langevin"), temperature=300.0,
+                         n_workers=2, reproducible=True, seed=11)
+        return _clone_seeds(e)[1:]  # [0] is the user's own Context
+    a, b = seeds(), seeds()
+    assert a == b
+    assert len(set(a)) == len(a) and 0 not in a
+
+
+def test_clone_seeds_do_not_collide_across_device_pools():
+    # On Reference the device index is only a label; each device builds its own
+    # pool, and the clone seed must come from a global counter.
+    e = OpenMMEngine(_build_reference_simulation("langevin"), temperature=300.0,
+                     n_workers=2, devices=[0, 1], reproducible=True, seed=11)
+    seeds = _clone_seeds(e)
+    assert len(seeds) == 4 and len(set(seeds)) == 4
+    e2 = OpenMMEngine(_build_reference_simulation("langevin"), temperature=300.0,
+                      n_workers=2, devices=[0, 1], reproducible=True, seed=11)
+    assert _clone_seeds(e2) == seeds
+
+
+def test_clone_seed_is_random_when_not_reproducible_even_if_user_seeded():
+    sim = _build_reference_simulation("langevin")  # user integrator has a nonzero seed
+    assert sim.integrator.getRandomNumberSeed() != 0
+    e = OpenMMEngine(sim, temperature=300.0, n_workers=3, reproducible=False)
+    assert all(s == 0 for s in _clone_seeds(e)[1:])

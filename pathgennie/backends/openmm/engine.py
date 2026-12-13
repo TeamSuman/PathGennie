@@ -187,6 +187,7 @@ class OpenMMEngine:
         # the module docstring). Never triggers a per-segment Context rebuild.
         self.reproducible = bool(reproducible)
         self.noise_seed = seed
+        self._clone_counter = 0  # global across all device pools -> distinct clone seeds
         self.temperature = temperature * unit.kelvin  # type: ignore
         self._cache: Dict[int, State] = {}
         self._next_id = 0
@@ -256,10 +257,14 @@ class OpenMMEngine:
         primary Context's device. On CPU/Reference ``device`` is only a label."""
         # A Context owns its integrator, so each clone needs a fresh copy.
         integrator = XmlSerializer.deserialize(XmlSerializer.serialize(self.sim.integrator))
-        if self.reproducible and hasattr(integrator, "setRandomNumberSeed"):
-            base = self.noise_seed if self.noise_seed is not None else integrator.getRandomNumberSeed()
-            if base is not None:  # distinct, deterministic stream per pooled Context
-                integrator.setRandomNumberSeed((int(base) + 1 + len(self._contexts)) % (2**31 - 1) or 1)
+        if hasattr(integrator, "setRandomNumberSeed"):
+            self._clone_counter += 1
+            seed = 0  # 0 = OpenMM picks a fresh random seed per clone
+            if self.reproducible:
+                base = self.noise_seed if self.noise_seed is not None else integrator.getRandomNumberSeed()
+                if base is not None:  # distinct, deterministic stream per pooled Context
+                    seed = (int(base) + self._clone_counter) % (2**31 - 1) or 1
+            integrator.setRandomNumberSeed(seed)
         platform = self.sim.context.getPlatform()
         props = {}
         key = self._device_key(platform)
