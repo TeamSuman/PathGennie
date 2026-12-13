@@ -343,3 +343,26 @@ def test_continued_run_counts_calls_from_zero():
     mf = MeanForceString(s.restrained_mean, n_steps=10, n_iterations=5)
     first = mf.run(straight()); second = mf.run(first.path, states=first.states)
     assert first.total_calls == 13 * 51 and second.total_calls == 13 * 50 and s.calls == 13 * 101
+
+
+def test_drift_ratio_separates_a_steady_drift_from_fluctuation():
+    """Same small net movement per window: a steady drift does not stop the run, a back-and-forth motion does."""
+    step = np.array([0.0, 1e-4])
+    drift = lambda i, c, n, s: (c + step, None)                           # noqa: E731
+    flip = lambda i, c, n, s: (c + (step if (s or 0) % 2 == 0 else -step) * 5, (s or 0) + 1)   # noqa: E731
+    kw = dict(n_steps=1, n_iterations=40, tol=0.01, window=10)
+    assert not MeanForceString(drift, **kw).run(straight()).converged     # net == travelled: ratio 1 > 0.5
+    assert MeanForceString(drift, drift_ratio=1.5, **kw).run(straight()).converged
+    res = MeanForceString(flip, **kw).run(straight())
+    assert res.converged and res.n_iterations == 10
+
+
+def test_call_count_falls_back_to_integration_steps_without_info():
+    m = len(straight()) - 2                                               # interior images; the ends are not sampled
+    mf = MeanForceString(lambda i, c, n, s: (c, None), n_steps=7, n_iterations=3).run(straight())
+    assert mf.calls == [7 * m, 14 * m, 21 * m]
+    sw = SwarmString(lambda i, c, a, b, n, s: ((np.tile(c, (n, 1)), np.tile(c, (n, 1))), None), n_equil=5, n_swarm=3,
+                     swarm_size=4, n_iterations=2).run(straight())
+    assert sw.calls == [(5 + 4 * 3) * m, 2 * (5 + 4 * 3) * m]
+    told = MeanForceString(lambda i, c, n, s: (c, None, {"calls": 9}), n_steps=7, n_iterations=1).run(straight())
+    assert told.total_calls == 9 * m
