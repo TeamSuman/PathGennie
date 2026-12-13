@@ -25,6 +25,7 @@ cd examples/toy_langevin && python run_toy.py
 | [`qmmm_alanine_conformation`](qmmm_alanine_conformation/amber/) | AMBER QM/MM | target | conformational change with a QM solute | `sander` |
 | [`qmmm_reactive_sn2`](qmmm_reactive_sn2/amber/) | AMBER QM/MM | target | a full reactive workflow: path generation → path-CV refinement → free energy → NEB reference | `sander` (DFTB3) |
 | [`path_refinement_engines`](path_refinement_engines/) | AMBER, GROMACS, OpenMM | — | driving `PathRefiner` from any backend through `EngineSampler` | one MD engine |
+| [`refinement_comparison`](refinement_comparison/) | none (NumPy) | — | mean-force string against swarm string on the Müller-Brown surface, in force calls | nothing |
 
 `mode: target` drives towards a known product state; `mode: escape` drives away from the
 starting basin when no product is known in advance.
