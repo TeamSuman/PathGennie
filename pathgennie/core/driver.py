@@ -106,7 +106,8 @@ def output_options(pg_cfg: dict, restart_path=None, flush_fn=None, stop_event=No
 
     ::
 
-        save_at: freq        # freq (periodic frames + final frame) | end (final frame only)
+        save_at: start       # start: frames at cycles 0, N, 2N, ... | end: N-1, 2N-1, ... | final: final frame only
+                             # (the final frame is always saved too, without duplicating a saved one)
         flush_freq: 100      # flush every N completed cycles (default 100; 0 = no cycle trigger)
         flush_interval_s: 900  # ...or when this many seconds passed since the last flush (default 900; 0 = no time trigger)
 
@@ -114,7 +115,7 @@ def output_options(pg_cfg: dict, restart_path=None, flush_fn=None, stop_event=No
     or set both to 0 to flush only on interruption / at the end.
     """
 
-    save_at = pg_cfg.get("save_at") or "freq"
+    save_at = pg_cfg.get("save_at") or "start"
     opts = {"save_at": save_at, "restart_path": restart_path, "flush_fn": flush_fn,
             "stop_event": stop_event}
     if pg_cfg.get("flush_freq") is not None:
@@ -171,15 +172,15 @@ class PathGennieDriver:
         on_max_try: str = "best",
         min_gain: float = 0.0,
         cycle_logger=None,
-        save_at: str = "freq",
+        save_at: str = "start",
         flush_freq: Optional[int] = None,
         flush_fn: Optional[Callable[[np.ndarray, np.ndarray], None]] = None,
         restart_path: Optional[str] = None,
         flush_interval_s: float = 900.0,
         stop_event: Optional[threading.Event] = None,
     ):
-        if save_at not in ("freq", "end"):
-            raise ValueError(f"save_at must be 'freq' or 'end', not {save_at!r}")
+        if save_at not in ("start", "end", "final"):
+            raise ValueError(f"save_at must be 'start', 'end' or 'final', not {save_at!r}")
         if scheme not in ("parallel", "serial"):
             raise ValueError(f"scheme must be 'parallel' or 'serial', not {scheme!r}")
         if accept not in ("record", "anchor"):
@@ -209,9 +210,11 @@ class PathGennieDriver:
         self.on_max_try = on_max_try
         self.min_gain = float(min_gain)
         self.cycle_logger = cycle_logger
-        # Output durability (PG-021/PG-022). ``save_at='end'`` keeps only the final
-        # frame (no periodic ones); 'freq' keeps periodic frames plus the
-        # always-written final frame. ``flush_fn(frames, metrics)`` (and the O(1)
+        # Output durability (PG-021/PG-022). ``save_at`` places the periodic
+        # frames: 'start' = cycles 0, N, 2N, ... (cycle % N == 0); 'end' = the end
+        # of each block of N cycles (cycle + 1) % N == 0, i.e. N-1, 2N-1, ...;
+        # 'final' = no periodic frames. The final frame is always written, unless
+        # already saved. ``flush_fn(frames, metrics)`` (and the O(1)
         # restart file) is called at cycle boundaries after every ``flush_freq``
         # completed cycles (default 100; 0 = off) *or* once ``flush_interval_s``
         # seconds (default 900; 0 = off) have passed since the last flush,
@@ -658,7 +661,7 @@ class PathGennieDriver:
                     # releasing previous_anchor.  Capturing only every save_freq-th cycle
                     # creates a discontinuous trajectory because the intervening committed
                     # segments are skipped.
-                    need_replay = self.save_subframes and self.save_at != "end" and new_anchor != previous_anchor
+                    need_replay = self.save_subframes and self.save_at != "final" and new_anchor != previous_anchor
 
                 if self.cycle_logger is not None:
                     self.cycle_logger.log_trials(cycle, trial_rows)
@@ -680,7 +683,7 @@ class PathGennieDriver:
                 if (not need_replay and new_anchor != previous_anchor
                         and previous_anchor != initial_handle):
                     self.engine.release(previous_anchor)
-                if (self.save_subframes and self.save_at != "end" and new_anchor == previous_anchor
+                if (self.save_subframes and self.save_at != "final" and new_anchor == previous_anchor
                         and len(trajectory) > 0):
                     last_saved_cycle = cycle   # anchor unchanged: already the last saved state
                 metric_history.append(metric)
@@ -730,7 +733,8 @@ class PathGennieDriver:
                             self.engine.release(previous_anchor)
                     last_saved_cycle = cycle
 
-                if cycle % save_freq == 0 and self.save_at != "end" and not self.save_subframes:
+                if (self.save_at != "final" and not self.save_subframes
+                        and (cycle + (self.save_at == "end")) % save_freq == 0):
                     save_frame(coords, anchor, metric)
                     last_saved_cycle = cycle
                 if cycle % save_freq == 0 and self.verbosity:

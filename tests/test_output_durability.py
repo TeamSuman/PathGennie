@@ -144,20 +144,54 @@ def test_multiple_of_save_freq_does_not_duplicate_last_frame():
     assert len(traj) == 2
 
 
-def test_save_at_end_keeps_only_the_final_frame():
-    runner = _runner(**output_options({"save_at": "end"}))
+def test_save_at_final_keeps_only_the_final_frame():
+    runner = _runner(**output_options({"save_at": "final"}))
     traj, metrics = _run(runner, max_cycle=6, save_freq=2)
     assert len(traj) == 1 and len(metrics) == 6
 
 
-@pytest.mark.parametrize("bad", ["sometimes", "both"])
+def test_save_at_start_is_the_default_grid():
+    traj, _ = _run(_runner(**output_options({"save_at": "start"})), max_cycle=6, save_freq=2)
+    ref, _ = _run(_runner(), max_cycle=6, save_freq=2)
+    assert len(traj) == len(ref) == 4          # cycles 0, 2, 4 + final 5
+
+
+def _saved_cycles(save_at, max_cycle, save_freq):
+    runner = _runner(**output_options({"save_at": save_at}))
+    traj, _ = _run(runner, max_cycle=max_cycle, save_freq=save_freq)
+    return len(traj)
+
+
+def test_save_at_end_grid_no_duplicate_final_when_multiple():
+    # cycles 0..5, N=3: saved 2, 5 (5 is the final cycle -> not duplicated)
+    assert _saved_cycles("end", 6, 3) == 2
+
+
+def test_save_at_end_grid_adds_final_frame_when_not_multiple():
+    # cycles 0..6, N=3: saved 2, 5 + extra final 6
+    assert _saved_cycles("end", 7, 3) == 3
+    # cycles 0..4, N=3: saved 2 + extra final 4
+    assert _saved_cycles("end", 5, 3) == 2
+
+
+def test_save_at_end_saves_the_block_end_cycles():
+    runner = _runner(**output_options({"save_at": "end"}))
+    traj, _ = _run(runner, max_cycle=7, save_freq=3)
+    start = _runner(**output_options({"save_at": "start"}))
+    straj, _ = _run(start, max_cycle=7, save_freq=3)
+    assert len(traj) == 3 and len(straj) == 3   # end: 2, 5 + final 6; start: 0, 3, 6
+    # start grid saves cycle 0 first, end grid never does
+    assert not np.array_equal(np.asarray(traj[0], dtype=float), np.asarray(straj[0], dtype=float))
+
+
+@pytest.mark.parametrize("bad", ["sometimes", "both", "freq"])
 def test_bad_save_at_rejected(bad):
     with pytest.raises(ValueError, match="save_at"):
         PathGennieDriver(None, None, None, **output_options({"save_at": bad}))
 
 
 def test_verbose_cycle_print_is_independent_of_save_at(capsys):
-    runner = _runner(**output_options({"save_at": "end"}))
+    runner = _runner(**output_options({"save_at": "final"}))
     runner.run(initial_pos=_pos(), tau1=5, tau2=5, max_trial=2, max_cycle=3, save_freq=1, verbosity=1)
     out = capsys.readouterr().out
     assert "Cycle 0:" in out and "Cycle 2:" in out

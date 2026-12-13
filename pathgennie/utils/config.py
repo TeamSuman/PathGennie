@@ -99,8 +99,10 @@ class PathGennieConfig(BaseModel):
         description="Save a full restart checkpoint every N cycles (0 = disabled). "
                     "Typically much larger than save_freq."
     )
-    save_at: Optional[Literal["freq", "end"]] = Field(
-        None, description="freq: periodic frames + the always-saved final frame; end: final frame only")
+    save_at: Optional[Literal["start", "end", "final"]] = Field(
+        None, description="Which cycles are saved every save_freq (default start). start: cycles 0, N, 2N, ...; "
+                          "end: N-1, 2N-1, ... (end of each block of N); final: no periodic frames. "
+                          "The final frame is always saved, without duplicating one already saved")
     flush_freq: Optional[int] = Field(
         None, ge=0,
         description="Flush restart file, trajectory and metrics to disk every N completed cycles (default 100; 0 = no cycle trigger). Each flush rewrites all frames: raise it for very large trajectories")

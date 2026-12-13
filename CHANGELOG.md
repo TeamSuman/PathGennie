@@ -40,7 +40,7 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `pathgennie.restart_from` (OpenMM): start a run from a previous run's XML restart
   State, preserving positions, velocities and box (refused if it is this run's own restart
   output; `distance_from_start` is then measured from the restart state).
-  `pathgennie.save_at: end` keeps only the final frame; `flush_freq`/`flush_interval_s`
+  `pathgennie.save_at: start|end|final` (default `start` = cycles 0, N, 2N, ...; `end` = N-1, 2N-1, ... the end of each block of N, matching patched group builds; `final` = only the final frame; the final frame is never duplicated); `flush_freq`/`flush_interval_s`
   control flushing.
 - **Optional cost controls for `PathRefiner.refine`** (PG-001), all off by default:
   `max_total_evals` (stop cleanly, return the best path so far, `budget_hit=True`),
