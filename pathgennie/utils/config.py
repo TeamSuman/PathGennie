@@ -47,8 +47,8 @@ class PathGennieConfig(BaseModel):
     sigma: Optional[float] = Field(None, gt=0, description="Selection softness (>0)")
     seed: Optional[int] = Field(None, description="Master RNG seed for reproducibility")
     reproducible_md: Optional[bool] = Field(
-        None, description="OpenMM: also make the Langevin noise reproducible (Context reinitialise per "
-                          "segment, slow). Default: true when seed is set. false = seed the driver only")
+        None, description="OpenMM: also seed the pooled Contexts' Langevin noise (once, at construction; "
+                          "no per-segment Context rebuild). Default: true when seed is set")
 
     # Trial scheme: N parallel samplers + softmax, or serial probing until accepted.
     scheme: Optional[Literal["parallel", "serial"]] = Field(

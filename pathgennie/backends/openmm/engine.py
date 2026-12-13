@@ -42,12 +42,20 @@ is reproducible regardless of which pooled Context executes a segment (the State
 fully determines it).
 
 A *stochastic* integrator needs more care. Its RNG stream is created together with
-the Context, so ``integrator.setRandomNumberSeed()`` alone has no effect on an
-already-built Context — two runs with an identical seed were measured diverging
-from the very first cycle. Passing ``reproducible=True`` makes the engine
-reinitialise the Context (preserving state) after re-seeding, which does control
-the noise stream. That costs a reinitialise per segment, so it is opt-in and is
-enabled automatically only when the case supplies a ``seed``.
+the Context, and OpenMM offers no way to re-seed it afterwards:
+``integrator.setRandomNumberSeed()`` on a live Context has no effect, and
+``Context.reinitialize(preserveState=True)`` restores the stream from the checkpoint
+(and costs ~0.3 s on CUDA, which made seeded runs ~10x slower than unseeded ones).
+The engine therefore never rebuilds or reinitialises a Context per segment. Instead
+every trial's *velocities* are drawn from the trial's seed
+(``setVelocitiesToTemperature(T, seed)``), and, with ``reproducible=True``, every
+*cloned* pool Context gets a deterministic thermostat seed (``seed`` + its index) at
+construction. The thermostat noise of a trial is then a function of which pooled
+Context ran it and of that Context's history, so it is exactly reproducible only
+with a single worker; the primary Simulation Context keeps whatever seed its
+integrator was built with (seed the integrator before building the Simulation if
+you need that stream fixed too). Deterministic integrators (Verlet) are fully
+reproducible regardless.
 """
 
 from __future__ import annotations
@@ -169,14 +177,16 @@ class OpenMMEngine:
         mem_safety: float = 0.15,
         verbose: bool = False,
         reproducible: bool = False,
+        seed: Optional[int] = None,
     ):
         """``n_workers`` is per device. ``devices`` (two or more logical GPU indices)
         enables one Context pool per device; otherwise ``device`` names the single
         card (``None``: wherever the Simulation's Context lives)."""
         self.sim = simulation
-        # Re-seed the integrator per segment (needs a Context reinitialise).
-        # Only meaningful when the case asked for a reproducible run.
+        # Seeds the thermostat of each *cloned* Context once, at construction (see
+        # the module docstring). Never triggers a per-segment Context rebuild.
         self.reproducible = bool(reproducible)
+        self.noise_seed = seed
         self.temperature = temperature * unit.kelvin  # type: ignore
         self._cache: Dict[int, State] = {}
         self._next_id = 0
@@ -244,6 +254,10 @@ class OpenMMEngine:
         primary Context's device. On CPU/Reference ``device`` is only a label."""
         # A Context owns its integrator, so each clone needs a fresh copy.
         integrator = XmlSerializer.deserialize(XmlSerializer.serialize(self.sim.integrator))
+        if self.reproducible and hasattr(integrator, "setRandomNumberSeed"):
+            base = self.noise_seed if self.noise_seed is not None else integrator.getRandomNumberSeed()
+            if base is not None:  # distinct, deterministic stream per pooled Context
+                integrator.setRandomNumberSeed((int(base) + 1 + len(self._contexts)) % (2**31 - 1) or 1)
         platform = self.sim.context.getPlatform()
         props = {}
         key = self._device_key(platform)
@@ -329,21 +343,8 @@ class OpenMMEngine:
         try:
             ctx.setState(state)
             integrator = ctx.getIntegrator()
-            seeded = False
-            try:
-                integrator.setRandomNumberSeed(int(seed))
-                seeded = True
-            except AttributeError:  # integrator without an RNG (e.g. Verlet)
-                pass
-            if seeded and self.reproducible:
-                # A stochastic integrator's RNG stream is created together with the
-                # Context, so changing the seed afterwards has no effect until the
-                # Context is reinitialised. Without this a "seeded" run is NOT
-                # reproducible on Langevin dynamics: two runs with an identical seed
-                # were measured diverging from the very first cycle. reinitialize()
-                # is costly, so it is opt-in via `reproducible` (set when the case
-                # supplies a seed) rather than paid on every segment by default.
-                ctx.reinitialize(preserveState=True)
+            # Per-trial randomness comes from the seeded velocity draw only; the
+            # Context (and its thermostat RNG) is reused, never rebuilt.
             if randomize_velocities:
                 ctx.setVelocitiesToTemperature(self.temperature, int(seed))
 

@@ -100,8 +100,8 @@ class PathGennieMD:
         self.save_subframes = bool(save_subframes)
         self.driver_options = dict(driver_options or {})
         # None -> reproducible exactly when seeded (previous behaviour). False with a
-        # seed: the driver (selection, velocity seeds) is seeded but the Langevin noise
-        # stream is not, which avoids a Context reinitialise per segment.
+        # seed: the driver (selection, velocity seeds) is seeded but the pooled
+        # Contexts' Langevin noise streams are not.
         self.reproducible_md = (seed is not None) if reproducible_md is None else bool(reproducible_md)
         self.subframe_stride = max(1, int(subframe_stride))
         self.checkpoint_freq = max(0, int(checkpoint_freq))
@@ -126,9 +126,10 @@ class PathGennieMD:
             self.sim, self.temperature,
             n_workers=n_workers, device=self.device, devices=self.devices,
             verbose=verbosity >= 1,
-            # A seeded case wants reproducibility, which on a stochastic integrator
-            # costs a Context reinitialise per segment. Unseeded runs skip it.
+            # A seeded case seeds the thermostat of each pooled Context once, at
+            # construction; no Context is rebuilt per segment.
             reproducible=self.reproducible_md,
+            seed=self.seed,
         )
         self.engine = engine  # exposed so a downstream stage can reuse it
         initial_handle = engine.create_state(initial_pos)

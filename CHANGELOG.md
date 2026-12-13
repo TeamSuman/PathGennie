@@ -21,12 +21,16 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `cycles.csv` (one row per cycle) and `trials.csv` (one row per evaluated trial,
   variable count per cycle) grow while the run proceeds; user observables add
   columns. Works for both schemes and all three backends.
-- **`pathgennie.reproducible_md`** (OpenMM). With `seed` set, the engine reinitialises
-  the Context before every segment so the Langevin noise is reproducible; for
-  segments of tens of steps that was measured ~30x slower. `reproducible_md: false`
-  keeps the seeded driver (selection, velocity seeds) without the reinitialise.
+- **`pathgennie.reproducible_md`** (OpenMM). With `seed` set, each pooled (cloned)
+  Context gets a deterministic thermostat seed once, at construction. Nothing is
+  rebuilt or reinitialised per segment.
 
 ### Fixed
+- **Seeded OpenMM runs no longer rebuild the Context per trial** (PG-007). The
+  per-segment `Context.reinitialize` made seeded runs ~10x slower than unseeded ones
+  and did not actually re-seed the thermostat (the checkpoint restores the RNG
+  stream). Per-trial randomness now comes from the seeded velocity draw; thermostat
+  noise is reproducible with a single worker (see `backends/openmm/engine.py`).
 - Subframe replay used the chosen trial's position among the *surviving* trials as
   its seed index, so after a quarantined trial the replayed segment could be a
   different trial's. Trials now carry their own seed index.
