@@ -4,11 +4,13 @@ torch is optional (``[ml]`` extra) and cannot always share a process with
 PLUMED + libtorch, so it is imported lazily and only by
 :class:`EnsemblePathRefinerFast` when it is actually constructed. Importing this
 module never imports torch. Use :func:`make_ensemble_refiner` with
-``backend="auto"|"numpy"|"torch"`` to pick one; ``"auto"`` uses torch when it is
-importable and falls back to :class:`EnsemblePathRefinerNumpy` otherwise.
+``backend="auto"|"numpy"|"torch"`` to pick one; ``"auto"`` tries ``import torch``
+(any exception -> fallback) and uses :class:`EnsemblePathRefinerNumpy` otherwise.
+If torch would crash the whole process rather than raise (PLUMED + libtorch),
+``"auto"`` cannot protect you: set ``nn_backend="numpy"`` so torch is never imported.
 """
 
-import importlib.util
+import functools
 
 import numpy as np
 
@@ -16,31 +18,50 @@ BACKENDS = ("auto", "numpy", "torch")
 
 
 def torch_available() -> bool:
-    """True if torch can be found, *without importing it*."""
-    return importlib.util.find_spec("torch") is not None
+    """True if ``import torch`` succeeds (any exception counts as unavailable).
+
+    A real import is attempted rather than ``find_spec``: a torch that is
+    installed but broken (missing CUDA/shared libraries, ABI clashes) raises on
+    import and must make ``backend="auto"`` fall back to NumPy. Note that a
+    native crash (segfault/abort, as can happen with PLUMED + libtorch in one
+    process) cannot be caught from Python; in that situation select
+    ``nn_backend="numpy"`` explicitly so torch is never imported.
+    """
+    try:
+        import torch  # noqa: F401
+    except Exception:  # noqa: BLE001 - broken installs raise many exception types
+        return False
+    return True
 
 
 def resolve_backend(backend="auto") -> str:
-    """Map ``"auto"|"numpy"|"torch"`` to ``"numpy"`` or ``"torch"``."""
+    """Map ``"auto"|"numpy"|"torch"`` to ``"numpy"`` or ``"torch"``.
+
+    ``"numpy"`` never imports torch (the escape hatch when torch would crash the
+    process, e.g. PLUMED + libtorch).
+    """
     backend = str(backend).lower()
     if backend not in BACKENDS:
         raise ValueError(f"backend must be one of {BACKENDS}, got {backend!r}")
     if backend == "auto":
         return "torch" if torch_available() else "numpy"
     if backend == "torch" and not torch_available():
-        raise ImportError("backend='torch' requested but torch is not installed; "
+        raise ImportError("backend='torch' requested but torch is not importable; "
                           "use backend='numpy' or 'auto'.")
     return backend
 
 
-def make_ensemble_refiner(backend="auto", hidden_dim=64, device=None):
-    """Build a refiner for the requested backend (``device`` is torch-only)."""
+def make_ensemble_refiner(backend="auto", hidden_dim=64, device=None, seed=0):
+    """Build a refiner for the requested backend (``device`` is torch-only,
+    ``seed`` seeds the NumPy backend's initialisation and batch shuffling)."""
     if resolve_backend(backend) == "torch":
         return EnsemblePathRefinerFast(hidden_dim=hidden_dim, device=device)
-    return EnsemblePathRefinerNumpy(hidden_dim=hidden_dim)
+    return EnsemblePathRefinerNumpy(hidden_dim=hidden_dim, seed=seed)
 
 
+@functools.lru_cache(maxsize=None)
 def _torch_pathnet_cls():
+    """Build the ``_PathNet`` module class once (torch imported on first use)."""
     import torch
     import torch.nn as nn
 
@@ -63,7 +84,17 @@ def _torch_pathnet_cls():
             base = (1.0 - t) * self.start + t * self.end
             return base + t * (1.0 - t) * self.net(t)
 
+    # Make instances picklable: pickle resolves ``<module>._PathNet``, served by
+    # the module-level __getattr__ below.
+    _PathNet.__module__ = __name__
+    _PathNet.__qualname__ = "_PathNet"
     return _PathNet
+
+
+def __getattr__(name):  # PEP 562: lazy, torch-free module import
+    if name == "_PathNet":
+        return _torch_pathnet_cls()
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 def _prepare_ensemble(trajectories, start, end, samples_per_traj, consensus_mode):
@@ -292,12 +323,18 @@ class EnsemblePathRefinerFast:
 # NumPy backend (no torch)
 # ----------------------------------------------------------------------
 
+def _sigmoid(x):
+    """Overflow-free logistic function (never exponentiates a positive number)."""
+    e = np.exp(-np.abs(x))
+    return np.where(x >= 0, 1.0, e) / (1.0 + e)
+
+
 def _silu(x):
-    return x / (1.0 + np.exp(-x))
+    return x * _sigmoid(x)
 
 
 def _silu_grad(x):
-    sg = 1.0 / (1.0 + np.exp(-x))
+    sg = _sigmoid(x)
     return sg * (1.0 + x * (1.0 - sg))
 
 

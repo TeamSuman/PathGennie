@@ -34,7 +34,8 @@ class PathRefinementConfig:
     nn_epochs: int = 2000
     nn_hidden_dim: int = 128
     device: str = "cpu"
-    # Consensus-network backend: "auto" (torch if installed, else NumPy), "numpy", "torch".
+    # Consensus-network backend: "auto" (torch if importable, else NumPy), "numpy", "torch".
+    # Use "numpy" when torch would crash the process (e.g. PLUMED + libtorch): it never imports torch.
     nn_backend: str = "auto"
     verbosity: int = 1
     # --- Parallel walker settings ---
@@ -413,6 +414,7 @@ class PathRefiner:
             refiner = make_ensemble_refiner(
                 backend=self.config.nn_backend,
                 hidden_dim=self.config.nn_hidden_dim, device=self.config.device,
+                seed=self.config.seed,
             )
 
             # Format for EnsemblePathRefinerFast: (T, N, D)

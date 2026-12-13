@@ -93,3 +93,47 @@ def test_path_refiner_runs_with_numpy_backend():
     res = PathRefiner(potential=None, config=cfg, sampler=sampler).refine(init)
     assert res.refined_path.shape == init.shape
     assert np.all(np.isfinite(res.refined_path))
+
+
+def test_auto_falls_back_when_torch_import_raises(monkeypatch):
+    # A torch that is installed but broken raises on import (not ImportError only).
+    monkeypatch.setitem(sys.modules, "torch", None)  # import torch -> ImportError
+    assert er.resolve_backend("auto") == "numpy"
+    monkeypatch.delitem(sys.modules, "torch")
+
+    import builtins
+    real = builtins.__import__
+
+    def boom(name, *a, **k):
+        if name == "torch":
+            raise OSError("libtorch_cuda.so: cannot open shared object file")
+        return real(name, *a, **k)
+
+    monkeypatch.setattr(builtins, "__import__", boom)
+    assert er.resolve_backend("auto") == "numpy"
+    with pytest.raises(ImportError):
+        er.resolve_backend("torch")
+
+
+def test_numpy_sigmoid_is_overflow_free():
+    import warnings
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        out = er._sigmoid(np.array([-1e4, -50.0, 0.0, 50.0, 1e4]))
+        er._silu(np.array([-1e4, 1e4]))
+        er._silu_grad(np.array([-1e4, 1e4]))
+    np.testing.assert_allclose(out, [0.0, 1 / (1 + np.exp(50)), 0.5, 1 / (1 + np.exp(-50)), 1.0], atol=1e-15)
+
+
+def test_factory_passes_seed_to_numpy_backend():
+    assert er.make_ensemble_refiner("numpy", seed=7).seed == 7
+
+
+def test_torch_pathnet_cached_and_picklable():
+    pytest.importorskip("torch")
+    import pickle
+    assert er._torch_pathnet_cls() is er._torch_pathnet_cls()
+    net = er.EnsemblePathRefinerFast._PathNet(dim=2, start=np.zeros(2), end=np.ones(2), hidden=4)
+    assert type(net).__qualname__ == "_PathNet" and type(net).__module__ == er.__name__
+    clone = pickle.loads(pickle.dumps(net))
+    assert type(clone) is type(net)
