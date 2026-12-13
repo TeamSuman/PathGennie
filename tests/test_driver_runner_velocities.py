@@ -41,3 +41,11 @@ def test_fresh_runner_leaves_the_samplers_and_the_seed_stream_unchanged():
 def test_unknown_runner_velocities_is_an_error():
     with pytest.raises(ValueError):
         _run(runner_velocities="hot")
+
+
+def test_subframe_replay_follows_the_runner_velocity_rule():
+    """The replay that regenerates subframes must run the runner as the committed segment did (review, 13 Dec 2026)."""
+    for mode, fresh in (("continue", False), ("fresh", True)):
+        runners = [r for n, _, r in _run(runner_velocities=mode, save_subframes=True).calls if n == 1]
+        assert len(runners) > 3                      # committed runners plus their replays
+        assert all(r == fresh for r in runners)

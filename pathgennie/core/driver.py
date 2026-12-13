@@ -179,6 +179,16 @@ class PathGennieDriver:
                     trajectory = list(ckpt["trajectory"])
                 if len(ckpt["metric_history"]) > 0:
                     metric_history = list(ckpt["metric_history"])
+                if self.memory is not None:
+                    # The memory counts are not stored in the checkpoint. Rebuild them from the saved frames (every
+                    # save_freq-th committed anchor; subframes add counts when save_subframes is on) and say so.
+                    for frame in trajectory:
+                        self.memory.add(frame)
+                    warnings.warn(
+                        "Resuming with a selection memory: its counts are not checkpointed and were rebuilt from the "
+                        f"{len(trajectory)} saved frames, so the penalties differ from an uninterrupted run.",
+                        RuntimeWarning, stacklevel=2,
+                    )
                 if self.verbosity:
                     print(f"Resuming from checkpoint at cycle {start_cycle} (loaded {len(trajectory)} frames)")
             else:
@@ -445,7 +455,7 @@ class PathGennieDriver:
                     subframe_blocks = [tau1_subframes]
                     if new_anchor == tau2_handle and not fallback:
                         tau2_result = self.engine.run_segment(
-                            tau1_replay_handle, tau2, randomize_velocities=False,
+                            tau1_replay_handle, tau2, randomize_velocities=self.runner_velocities == "fresh",
                             seed=tau2_seed, device=tau2_device,
                             save_subframes=True, subframe_stride=self.subframe_stride,
                         )

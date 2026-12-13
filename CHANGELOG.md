@@ -9,14 +9,15 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 - **Runner velocity option** (29 Nov 2026; `PathGennieDriver(runner_velocities="continue"|"fresh")`). "fresh" runs the
   tau2 runner from fresh Maxwell-Boltzmann velocities at the chosen sampler's end coordinates; samplers and the seed
-  stream are unchanged. Default "continue" leaves the driver unchanged. Tests: `tests/test_driver_runner_velocities.py`.
+  stream are unchanged; the subframe replay runs the runner by the same rule. Default "continue" leaves the driver
+  unchanged. Tests: `tests/test_driver_runner_velocities.py`.
   Molecular test: phaseX/TS8 (no cooling on PM6).
 - **Selection memory for the target-mode driver** (28 Nov 2026; `core/memory.py`, `PathGennieDriver(memory=...)`).
   `SelectionMemory(features, cell, weight)` counts committed anchors per grid cell of a feature space; with it the
   softmax selection uses `metric - weight * ln(1 + n)` for each trial, n = anchors already in the trial end's cell.
   The start and every committed anchor are added. Dynamics are unbiased. Softmax only (`first_accept` with memory
-  raises). The trial log gains `penalties`. Default `memory=None` leaves the driver unchanged. Not restored from a
-  checkpoint. Tests: `tests/test_selection_memory.py`. Background and the molecular test: phaseX/TS3, phaseX/TS6.
+  raises). The trial log gains `penalties`. Default `memory=None` leaves the driver unchanged. The counts are not
+  checkpointed: a resumed run rebuilds them from the saved frames and warns. Tests: `tests/test_selection_memory.py`. Background and the molecular test: phaseX/TS3, phaseX/TS6.
 
 ### Changed
 - **`search/rrt.py`: RRT-Connect after a stress test** (27 Nov 2026; Mueller-Brown surface at kT = 1 with 22 kT

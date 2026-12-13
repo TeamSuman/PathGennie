@@ -92,3 +92,18 @@ def test_trial_log_carries_the_penalties(tmp_path):
         eng.create_handle([0, 0, 0]), tau1=2, tau2=3, max_trial=4, max_cycle=2)
     rows = [json.loads(line) for line in log.read_text().splitlines()]
     assert len(rows[0]["penalties"]) == 4 and all(p >= 0 for p in rows[0]["penalties"])
+
+
+def test_resume_rebuilds_the_memory_from_saved_frames_and_warns(tmp_path):
+    """The counts are not in the checkpoint: a resumed run refills them from the saved frames and says so."""
+    pytest.importorskip("h5py")
+    ck = str(tmp_path / "ck.h5")
+    eng = _engine()
+    _driver(eng, SelectionMemory(X0, cell=0.1, weight=0.1)).run(
+        eng.create_handle([0, 0, 0]), tau1=2, tau2=3, max_trial=4, max_cycle=3, save_freq=1,
+        checkpoint_path=ck, checkpoint_freq=1)
+    eng = _engine(); mem = SelectionMemory(X0, cell=0.1, weight=0.1)
+    with pytest.warns(RuntimeWarning, match="not checkpointed"):
+        _driver(eng, mem).run(eng.create_handle([0, 0, 0]), tau1=2, tau2=3, max_trial=4, max_cycle=5, save_freq=1,
+                              checkpoint_path=ck, checkpoint_freq=1)
+    assert mem.total >= 3 + 2                        # refilled from the saved frames, then two more cycles
