@@ -37,6 +37,7 @@ import numpy as np
 from .engine import Engine, Handle
 from .parallel import ParallelExecutor, SerialExecutor
 from .progress import ProgressVariable
+from .memory import SelectionMemory
 from .selection import softmax_select
 
 __all__ = ["PathGennieDriver", "TrialResult"]
@@ -70,6 +71,8 @@ class PathGennieDriver:
         selection: str = "softmax",
         accept_batch: int = 0,
         trial_log: Optional[str] = None,
+        memory: Optional[SelectionMemory] = None,
+        runner_velocities: str = "continue",
     ):
         # selection="first_accept" is the rule the PathGennie papers describe (JCTC 2025; JCTC 2026 §2.1): samplers
         # are drawn in order and the first that advances the metric beyond the anchor's is accepted and extended by
@@ -97,6 +100,18 @@ class PathGennieDriver:
         # one was taken, and the metric after tau2. It gives acceptance, gain and the gain kept after relaxation
         # per cycle (phaseX/TUNING_STRATEGY.md, 18 Nov 2026). Appended to, so a resumed run continues the file.
         self.trial_log = str(trial_log) if trial_log else None
+        # memory: optional SelectionMemory (core/memory.py, 28 Nov 2026). The softmax metric of a trial becomes
+        # metric - weight * ln(1 + n), n = committed anchors in the trial end's cell; the start and every committed
+        # anchor are added. Softmax only: first-accept compares with the anchor's metric, which memory would change.
+        if memory is not None and selection != "softmax":
+            raise ValueError("memory is supported with selection='softmax' only")
+        self.memory = memory
+        # runner_velocities (29 Nov 2026, phaseX/TS8): "continue" (default, the PathGennie rule) runs the tau2 runner
+        # with the chosen sampler's velocities; "fresh" redraws Maxwell-Boltzmann velocities at the sampler's end
+        # coordinates, so the selected sampler's momentum is not carried into the commit. Seeds are drawn as before.
+        if runner_velocities not in ("continue", "fresh"):
+            raise ValueError(f"runner_velocities must be 'continue' or 'fresh', not {runner_velocities!r}")
+        self.runner_velocities = runner_velocities
 
     def _seed(self) -> int:
         return int(self.rng.integers(1, 2_147_483_647))
@@ -176,6 +191,8 @@ class PathGennieDriver:
             anchor_coords = self.engine.get_coords(anchor)
             anchor_cv, anchor_metric = self._evaluate(anchor_coords, cycle=0)
             storage = None
+        if self.memory is not None:
+            self.memory.add(anchor_coords)
 
         def save_frame(coords: np.ndarray, handle: Handle, metric_val: float) -> None:
             trajectory.append(coords.copy())
@@ -276,6 +293,9 @@ class PathGennieDriver:
             n_quarantined += len(all_trials) - len(trials)
             if self.selection != "first_accept":
                 metrics = np.array([t.metric for t in trials], dtype=float)
+                if self.memory is not None:
+                    penalties = [self.memory.penalty(t.coords) for t in trials]
+                    metrics = metrics - np.asarray(penalties, dtype=float)
                 chosen_idx = softmax_select(metrics, self.sigma, self.rng)
             chosen = None if fallback else trials[chosen_idx]
 
@@ -323,7 +343,7 @@ class PathGennieDriver:
                 tau2_handle = None
                 try:
                     tau2_handle = self.engine.run_segment(
-                        chosen.handle, tau2, randomize_velocities=False,
+                        chosen.handle, tau2, randomize_velocities=self.runner_velocities == "fresh",
                         seed=tau2_seed, device=tau2_device,
                     )
                     tau2_coords = self.engine.get_coords(tau2_handle)
@@ -395,10 +415,13 @@ class PathGennieDriver:
                         "sampler_metric": None if fallback else float(chosen.metric),
                         "runner_metric": float(tau2_metric) if took_runner else None,
                         "metric": float(metric),
+                        **({"penalties": [float(p) for p in penalties]} if self.memory is not None else {}),
                     }) + "\n")
 
             anchor, anchor_coords, anchor_cv, anchor_metric = new_anchor, coords, cv, metric
             metric_history.append(metric)
+            if self.memory is not None:
+                self.memory.add(coords)
 
             # Let adaptive progress variables (e.g. SPIB) buffer the path and
             # retrain on the fly. Done once per cycle on the committed anchor so
