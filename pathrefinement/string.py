@@ -5,10 +5,10 @@ Two established refiners that take the same input as the walker protocol of
 move it to the minimum free-energy path (MFEP):
 
 * :class:`MeanForceString` -- restrained sampling at every image; each image
-  moves to the mean CV position of its restrained window. With ``gain=1`` this
-  is the mean-position update of Rosta et al., JACS 133, 8934 (2011), a
-  finite-temperature string in the sense of Maragliano et al., JCP 125, 024106
-  (2006).
+  moves along ``M (mean_cv - center)``, where ``M`` is the metric tensor of the
+  CVs (Maragliano et al., JCP 125, 024106 (2006)). With ``M = 1`` and
+  ``gain = 1`` each image moves to its window mean, the update of Rosta et al.,
+  JACS 133, 8934 (2011).
 * :class:`SwarmString` -- the string method with swarms of trajectories, Pan,
   Sezer and Roux, JPCB 112, 3432 (2008): short unrestrained trajectories from
   each restrained image; each image moves by the mean drift of its swarm.
@@ -22,7 +22,7 @@ Sampler contracts
 -----------------
 ``MeanForceString(sample=...)``::
 
-    sample(image, center, n_steps, state) -> (mean_cv, state)
+    sample(image, center, n_steps, state) -> (mean_cv, state[, info])
 
 runs ``n_steps`` of dynamics restrained to ``center`` (the CV values of image
 number ``image``), starting from ``state`` (``None`` on the first call for that
@@ -30,15 +30,38 @@ image), and returns the mean CV position and the state to continue from.
 
 ``SwarmString(sample=...)``::
 
-    sample(image, center, n_equil, n_swarm, swarm_size, state) -> (end_cvs, state)
+    sample(image, center, n_equil, n_swarm, swarm_size, state) -> (end_cvs, state[, info])
 
 runs ``n_equil`` restrained steps, then ``swarm_size`` unrestrained
 trajectories of ``n_swarm`` steps from configurations of that restrained run,
 and returns their final CV values as an array ``[swarm_size, n_cv]``.
 
-Cost is counted in force calls: ``n_images * n_steps`` per iteration for the
-mean-force string, ``n_images * (n_equil + swarm_size * n_swarm)`` for the swarm
-string. End images stay fixed.
+``info`` is an optional dict:
+
+* ``"metric"`` (mean-force string only): the window average of the metric
+  tensor ``M_ab = sum_i (1/m_i) (d cv_a / d x_i) (d cv_b / d x_i)``, shape
+  ``[n_cv, n_cv]``. **It is needed whenever the CVs are not Cartesian
+  coordinates of atoms of equal mass** (distances, angles, mixed units).
+  Without it the mean-force string follows the plain free-energy gradient in CV
+  space and converges to a different path than the swarm string, whose drift
+  carries ``M`` by construction. Only the direction of ``M`` is used: it is
+  scaled to unit largest eigenvalue, so no CV moves further than ``gain``
+  times its window-mean shift. With very unequal eigenvalues the slow CVs
+  then need a larger ``gain`` (up to the eigenvalue ratio).
+* ``"calls"``: the force calls the sampler really spent. Without it the refiner
+  counts integration steps: ``n_steps`` per image for the mean-force string and
+  ``n_equil + swarm_size * n_swarm`` for the swarm string. An MD engine usually
+  spends one more force call per started run (per swarm trajectory in
+  particular); report it here so costs can be compared fairly.
+
+Periodic CVs (dihedrals) are handled with ``period``: displacements are taken by
+the minimum-image rule and the path is kept continuous (unwrapped) internally, so
+``center`` may lie outside the primary interval; the sampler must wrap it and
+must average periodic CVs relative to ``center``.
+
+With ``fixed_ends=True`` (default) the two end images are not sampled and not
+moved. With ``fixed_ends=False`` they are sampled and move with the full
+displacement, so they relax into their basins.
 """
 
 from __future__ import annotations
@@ -49,6 +72,8 @@ from typing import Any, Callable, List, Optional, Sequence, Tuple
 import numpy as np
 
 __all__ = [
+    "wrap",
+    "unwrap",
     "reparametrize",
     "tangents",
     "perpendicular",
@@ -61,14 +86,44 @@ __all__ = [
 
 
 # ---------------------------------------------------------------------- geometry
-def reparametrize(path: np.ndarray, n_images: Optional[int] = None) -> np.ndarray:
+def _period(period, n_cv):
+    if period is None:
+        return None
+    p = np.array([np.nan if q is None else float(q) for q in period], dtype=float)
+    if p.shape != (n_cv,):
+        raise ValueError("period must have one entry per CV (None or 0 for a non-periodic CV)")
+    p[~(p > 0.0)] = np.nan
+    return None if np.all(np.isnan(p)) else p
+
+
+def wrap(delta: np.ndarray, period=None) -> np.ndarray:
+    """Minimum-image form of a CV difference; ``period`` has one entry per CV (None/0: not periodic)."""
+    d = np.asarray(delta, dtype=float)
+    p = _period(period, d.shape[-1])
+    if p is None:
+        return d
+    per = np.where(np.isnan(p), 1.0, p)
+    return np.where(np.isnan(p), d, d - per * np.round(d / per))
+
+
+def unwrap(path: np.ndarray, period=None) -> np.ndarray:
+    """Make a path continuous across periodic boundaries (image 0 is kept)."""
+    p = np.asarray(path, dtype=float)
+    if _period(period, p.shape[1]) is None:
+        return p.copy()
+    return p[0] + np.concatenate([np.zeros((1, p.shape[1])), np.cumsum(wrap(np.diff(p, axis=0), period), axis=0)])
+
+
+def reparametrize(path: np.ndarray, n_images: Optional[int] = None, period=None) -> np.ndarray:
     """Return ``path`` with images at equal arc length (linear interpolation).
 
-    ``path`` is ``[n_images, n_cv]``. The two end images are kept exactly.
+    ``path`` is ``[n_images, n_cv]``. The two end images are kept exactly. With
+    ``period`` the path is unwrapped first and returned continuous.
     """
     p = np.asarray(path, dtype=float)
     if p.ndim != 2 or p.shape[0] < 2:
         raise ValueError("path must be an array [n_images >= 2, n_cv]")
+    p = unwrap(p, period)
     n = int(n_images or p.shape[0])
     seg = np.linalg.norm(np.diff(p, axis=0), axis=1)
     cum = np.concatenate([[0.0], np.cumsum(seg)])
@@ -81,7 +136,7 @@ def reparametrize(path: np.ndarray, n_images: Optional[int] = None) -> np.ndarra
 
 
 def tangents(path: np.ndarray) -> np.ndarray:
-    """Unit tangents by central differences (one-sided at the ends)."""
+    """Unit tangents by central differences (one-sided at the ends); ``path`` must be continuous."""
     p = np.asarray(path, dtype=float)
     t = np.empty_like(p)
     t[1:-1] = p[2:] - p[:-2]
@@ -91,13 +146,16 @@ def tangents(path: np.ndarray) -> np.ndarray:
     return t / np.where(norm > 0.0, norm, 1.0)
 
 
-def perpendicular(displacement: np.ndarray, path: np.ndarray) -> np.ndarray:
-    """Component of ``displacement`` perpendicular to the path; zero at the ends."""
+def perpendicular(displacement: np.ndarray, path: np.ndarray, fixed_ends: bool = True) -> np.ndarray:
+    """Component of ``displacement`` perpendicular to the path.
+
+    The end images get zero (``fixed_ends=True``) or keep their full displacement.
+    """
     t = tangents(path)
     d = np.asarray(displacement, dtype=float)
     out = d - np.sum(d * t, axis=1, keepdims=True) * t
-    out[0] = 0.0
-    out[-1] = 0.0
+    out[0] = 0.0 if fixed_ends else d[0]
+    out[-1] = 0.0 if fixed_ends else d[-1]
     return out
 
 
@@ -111,7 +169,7 @@ def _point_to_polyline(points: np.ndarray, line: np.ndarray) -> np.ndarray:
 
 
 def path_distance(path: np.ndarray, reference: np.ndarray) -> float:
-    """Symmetric mean distance between two polylines in CV space."""
+    """Symmetric mean distance between two continuous polylines in CV space."""
     p = reparametrize(path, 4 * len(path))
     r = np.asarray(reference, dtype=float)
     return 0.5 * float(_point_to_polyline(p, r).mean() + _point_to_polyline(r, np.asarray(path, float)).mean())
@@ -154,8 +212,14 @@ def _smooth(path: np.ndarray, s: float) -> np.ndarray:
     return out
 
 
+def _unpack(ret):
+    if not isinstance(ret, tuple) or len(ret) not in (2, 3):
+        raise ValueError("a sampler must return (value, state) or (value, state, info)")
+    return ret[0], ret[1], (ret[2] if len(ret) == 3 and ret[2] else {})
+
+
 class _StringBase:
-    def __init__(self, n_iterations, tol, patience, smoothing, average, max_calls, callback):
+    def __init__(self, n_iterations, tol, patience, smoothing, average, max_calls, callback, fixed_ends, period):
         if n_iterations < 1:
             raise ValueError("n_iterations must be >= 1")
         if not 0.0 <= smoothing < 1.0:
@@ -167,13 +231,29 @@ class _StringBase:
         self.average = bool(average)
         self.max_calls = max_calls
         self.callback = callback
+        self.fixed_ends = bool(fixed_ends)
+        self.period = period
+        self.project = True
 
-    def _step(self, path, states) -> Tuple[np.ndarray, int]:  # pragma: no cover - abstract
+    def _displacement(self, image, center, state):  # pragma: no cover - abstract
+        """-> (displacement of the image, new state, force calls)."""
         raise NotImplementedError
+
+    def _step(self, path, states) -> Tuple[np.ndarray, int]:
+        """One update before smoothing and reparametrisation. -> (new path, force calls)."""
+        m = path.shape[0]
+        d = np.zeros_like(path)
+        calls = 0
+        for i in (range(1, m - 1) if self.fixed_ends else range(m)):
+            d[i], states[i], used = self._displacement(i, path[i], states[i])
+            calls += int(used)
+        if self.project:
+            d = perpendicular(d, path, fixed_ends=self.fixed_ends)
+        return path + d, calls
 
     def run(self, path: np.ndarray, states: Optional[Sequence[Any]] = None) -> StringResult:
         """Refine ``path`` (``[n_images, n_cv]``). ``states``: sampler states to continue from."""
-        p = reparametrize(path)
+        p = reparametrize(path, period=self.period)
         m = p.shape[0]
         if m < 3:
             raise ValueError("a string needs at least 3 images")
@@ -212,18 +292,19 @@ class MeanForceString(_StringBase):
     """Mean-force (restrained-mean) string.
 
     Each iteration runs ``n_steps`` restrained steps per image and moves every
-    interior image by ``gain`` times the perpendicular part of
-    ``mean_cv - center``; the path is then reparametrised to equal arc length.
+    image by ``gain`` times the perpendicular part of ``M (mean_cv - center)``;
+    the path is then reparametrised to equal arc length. ``M`` is the metric
+    tensor reported by the sampler (``info["metric"]``), the identity if absent.
 
     Parameters
     ----------
     sample:
-        ``sample(image, center, n_steps, state) -> (mean_cv, state)`` (see the
-        module docstring).
+        ``sample(image, center, n_steps, state) -> (mean_cv, state[, info])``
+        (see the module docstring).
     n_steps:
         Restrained steps per image and iteration.
     gain:
-        Step length; 1 moves each image to its window mean.
+        Step length; with the identity metric, 1 moves each image to its window mean.
     n_iterations, tol, patience:
         Run at most ``n_iterations``; with ``tol`` set, stop once the mean image
         displacement stayed below ``tol`` for ``patience`` iterations. A useful
@@ -237,6 +318,10 @@ class MeanForceString(_StringBase):
         Optional force-call budget.
     callback:
         ``callback(iteration, path, calls)`` after every iteration.
+    fixed_ends:
+        Keep the end images (default; they are then not sampled) or let them relax.
+    period:
+        One entry per CV: its period, or None for a non-periodic CV.
 
     Notes
     -----
@@ -247,19 +332,25 @@ class MeanForceString(_StringBase):
 
     def __init__(self, sample: Callable, n_steps: int, gain: float = 1.0, n_iterations: int = 100,
                  tol: Optional[float] = None, patience: int = 3, smoothing: float = 0.0, average: bool = False,
-                 max_calls: Optional[int] = None, callback: Optional[Callable] = None):
-        super().__init__(n_iterations, tol, patience, smoothing, average, max_calls, callback)
+                 max_calls: Optional[int] = None, callback: Optional[Callable] = None, fixed_ends: bool = True,
+                 period: Optional[Sequence] = None):
+        super().__init__(n_iterations, tol, patience, smoothing, average, max_calls, callback, fixed_ends, period)
         if n_steps < 1:
             raise ValueError("n_steps must be >= 1")
         if gain <= 0.0:
             raise ValueError("gain must be > 0")
         self.sample, self.n_steps, self.gain = sample, int(n_steps), float(gain)
 
-    def _step(self, path, states):
-        mean = np.empty_like(path)
-        for i in range(path.shape[0]):
-            mean[i], states[i] = self.sample(i, path[i], self.n_steps, states[i])
-        return path + self.gain * perpendicular(mean - path, path), path.shape[0] * self.n_steps
+    def _displacement(self, image, center, state):
+        mean, state, info = _unpack(self.sample(image, center, self.n_steps, state))
+        d = wrap(np.asarray(mean, dtype=float) - center, self.period)
+        metric = info.get("metric")
+        if metric is not None:
+            metric = np.asarray(metric, dtype=float)
+            if metric.shape != (center.size, center.size):
+                raise ValueError("info['metric'] must have shape [n_cv, n_cv]")
+            d = metric @ d / np.linalg.eigvalsh(0.5 * (metric + metric.T)).max()
+        return self.gain * d, state, info.get("calls", self.n_steps)
 
 
 class SwarmString(_StringBase):
@@ -267,107 +358,132 @@ class SwarmString(_StringBase):
 
     Each iteration runs ``n_equil`` restrained steps per image, launches
     ``swarm_size`` unrestrained trajectories of ``n_swarm`` steps and moves each
-    interior image by the mean drift of its swarm. ``project=True`` (default)
-    removes the drift along the path before reparametrisation.
+    image by the mean drift of its swarm. ``project=True`` (default) removes the
+    drift along the path before reparametrisation.
 
-    ``sample(image, center, n_equil, n_swarm, swarm_size, state) -> (end_cvs, state)``;
-    the other parameters are as for :class:`MeanForceString`.
+    ``sample(image, center, n_equil, n_swarm, swarm_size, state) -> (end_cvs, state[, info])``;
+    the other parameters are as for :class:`MeanForceString`. The swarm drift
+    already contains the metric tensor, so no ``info["metric"]`` is used.
     """
 
     def __init__(self, sample: Callable, n_equil: int, n_swarm: int, swarm_size: int, project: bool = True,
                  n_iterations: int = 100, tol: Optional[float] = None, patience: int = 3, smoothing: float = 0.0,
-                 average: bool = False, max_calls: Optional[int] = None, callback: Optional[Callable] = None):
-        super().__init__(n_iterations, tol, patience, smoothing, average, max_calls, callback)
+                 average: bool = False, max_calls: Optional[int] = None, callback: Optional[Callable] = None,
+                 fixed_ends: bool = True, period: Optional[Sequence] = None):
+        super().__init__(n_iterations, tol, patience, smoothing, average, max_calls, callback, fixed_ends, period)
         if min(n_equil, n_swarm, swarm_size) < 1:
             raise ValueError("n_equil, n_swarm and swarm_size must be >= 1")
         self.sample = sample
-        self.n_equil, self.n_swarm, self.swarm_size, self.project = int(n_equil), int(n_swarm), int(swarm_size), project
+        self.n_equil, self.n_swarm, self.swarm_size = int(n_equil), int(n_swarm), int(swarm_size)
+        self.project = bool(project)
 
-    def _step(self, path, states):
-        drift = np.zeros_like(path)
-        for i in range(path.shape[0]):
-            ends, states[i] = self.sample(i, path[i], self.n_equil, self.n_swarm, self.swarm_size, states[i])
-            ends = np.asarray(ends, dtype=float)
-            if ends.shape != (self.swarm_size, path.shape[1]):
-                raise ValueError("swarm sampler must return an array [swarm_size, n_cv]")
-            drift[i] = ends.mean(axis=0) - path[i]
-        if self.project:
-            drift = perpendicular(drift, path)
-        else:
-            drift[0] = 0.0
-            drift[-1] = 0.0
-        return path + drift, path.shape[0] * (self.n_equil + self.swarm_size * self.n_swarm)
+    def _displacement(self, image, center, state):
+        ends, state, info = _unpack(self.sample(image, center, self.n_equil, self.n_swarm, self.swarm_size, state))
+        ends = np.asarray(ends, dtype=float)
+        if ends.shape != (self.swarm_size, center.size):
+            raise ValueError("swarm sampler must return an array [swarm_size, n_cv]")
+        drift = wrap(ends - center, self.period).mean(axis=0)
+        return drift, state, info.get("calls", self.n_equil + self.swarm_size * self.n_swarm)
 
 
 # --------------------------------------------------------------- reference sampler
 class LangevinSampler:
     """Reference sampler for analytic potentials (underdamped Langevin, BAOAB, unit mass).
 
-    ``gradient(x) -> dV/dx`` for positions ``x`` of shape ``[..., n_dim]``; the
-    first ``n_cv`` coordinates are the CVs. Use :meth:`restrained_mean` as the
-    ``sample`` of :class:`MeanForceString` and :meth:`swarm` as the ``sample`` of
-    :class:`SwarmString`. The restraint energy is ``0.5 * k * (cv - center)**2``.
+    ``gradient(x) -> dV/dx`` for positions ``x`` of shape ``[..., n_dim]``. The
+    CVs are the first ``n_cv`` coordinates times ``cv_scale`` (default 1), so a
+    non-trivial metric tensor ``diag(cv_scale**2)`` can be tested. Use
+    :meth:`restrained_mean` as the ``sample`` of :class:`MeanForceString` and
+    :meth:`swarm` as the ``sample`` of :class:`SwarmString`. The restraint
+    energy is ``0.5 * k * (cv - center)**2``.
+
+    Every gradient evaluation is counted in ``calls`` and reported to the
+    refiner. Gradients at the end of a restrained run and at the swarm start
+    configurations are reused, so a restrained block of n steps costs n calls
+    and a swarm trajectory of n steps costs n calls (plus one call per image at
+    the very first iteration).
     """
 
     def __init__(self, gradient: Callable[[np.ndarray], np.ndarray], n_dim: int, kT: float = 1.0, dt: float = 0.01,
                  friction: float = 1.0, k: float = 100.0, n_cv: Optional[int] = None, seed: Optional[int] = None,
-                 skip_fraction: float = 0.2):
+                 skip_fraction: float = 0.2, cv_scale: Optional[Sequence[float]] = None):
         self.gradient, self.n_dim, self.kT, self.dt = gradient, int(n_dim), float(kT), float(dt)
         self.friction, self.k, self.n_cv = float(friction), float(k), int(n_cv or n_dim)
         self.rng = np.random.default_rng(seed)
         self.skip_fraction = float(skip_fraction)
+        self.scale = np.ones(self.n_cv) if cv_scale is None else np.asarray(cv_scale, dtype=float)
+        if self.scale.shape != (self.n_cv,):
+            raise ValueError("cv_scale must have one entry per CV")
+        self.metric = None if cv_scale is None else np.diag(self.scale ** 2)
         self.calls = 0
 
-    def _run(self, x, v, n, center=None, accumulate_from=None, grab=()):
+    def _grad(self, x):
+        self.calls += int(np.prod(x.shape[:-1], dtype=int)) if x.ndim > 1 else 1
+        return np.asarray(self.gradient(x), dtype=float)
+
+    def _run(self, x, v, g, n, center=None, accumulate_from=None, grab=()):
+        """n BAOAB steps from (x, v) with bare gradient g at x. -> x, v, g, mean CV, grabbed (x, g) pairs."""
         dt = self.dt
         c1 = np.exp(-self.friction * dt)
         c2 = np.sqrt((1.0 - c1 * c1) * self.kT)
 
-        def force(x):
-            f = -np.asarray(self.gradient(x), dtype=float)
+        def force(x, g):
+            f = -g
             if center is not None:
-                f[..., :self.n_cv] -= self.k * (x[..., :self.n_cv] - center)
+                f = f.copy()
+                f[..., :self.n_cv] -= self.k * self.scale * (self.scale * x[..., :self.n_cv] - center)
             return f
 
         x, v = np.array(x, dtype=float), np.array(v, dtype=float)
-        f = force(x)
+        f = force(x, g)
         acc, cnt, out = np.zeros(x.shape[:-1] + (self.n_cv,)), 0, []
         for i in range(int(n)):
             v += 0.5 * dt * f
             x += 0.5 * dt * v
             v = c1 * v + c2 * self.rng.standard_normal(x.shape)
             x += 0.5 * dt * v
-            f = force(x)
+            g = self._grad(x)
+            f = force(x, g)
             v += 0.5 * dt * f
             if accumulate_from is not None and i >= accumulate_from:
-                acc += x[..., :self.n_cv]
+                acc += self.scale * x[..., :self.n_cv]
                 cnt += 1
             if (i + 1) in grab:
-                out.append(x.copy())
-        self.calls += int(n) * int(np.prod(x.shape[:-1], dtype=int) or 1)
-        return x, v, (acc / cnt if cnt else None), out
+                out.append((x.copy(), g.copy()))
+        return x, v, g, (acc / cnt if cnt else None), out
 
     def _init(self, center, state):
         if state is not None:
             return state
         x = np.zeros(self.n_dim)
-        x[:self.n_cv] = center
-        return x, np.sqrt(self.kT) * self.rng.standard_normal(self.n_dim)
+        x[:self.n_cv] = np.asarray(center, dtype=float) / self.scale
+        return x, np.sqrt(self.kT) * self.rng.standard_normal(self.n_dim), self._grad(x)
+
+    def _info(self, calls0):
+        info = {"calls": self.calls - calls0}
+        if self.metric is not None:
+            info["metric"] = self.metric
+        return info
 
     def restrained_mean(self, image, center, n_steps, state):
-        x, v = self._init(center, state)
+        c0 = self.calls
+        x, v, g = self._init(center, state)
         skip = min(int(self.skip_fraction * n_steps), n_steps - 1)
-        x, v, mean, _ = self._run(x, v, n_steps, center=np.asarray(center, float), accumulate_from=skip)
-        return mean, (x, v)
+        x, v, g, mean, _ = self._run(x, v, g, n_steps, center=np.asarray(center, float), accumulate_from=skip)
+        return mean, (x, v, g), self._info(c0)
 
     def swarm(self, image, center, n_equil, n_swarm, swarm_size, state):
-        x, v = self._init(center, state)
+        c0 = self.calls
+        x, v, g = self._init(center, state)
         first = n_equil // 2 if n_equil >= 2 * swarm_size else 0
         grab = sorted({max(1, int(round(first + (n_equil - first) * (j + 1) / swarm_size))) for j in range(swarm_size)})
-        x, v, _, conf = self._run(x, v, n_equil, center=np.asarray(center, float), grab=grab)
+        x, v, g, _, conf = self._run(x, v, g, n_equil, center=np.asarray(center, float), grab=grab)
         while len(conf) < swarm_size:
             conf = conf + conf
-        xs = np.stack(conf[:swarm_size])
+        xs = np.stack([c[0] for c in conf[:swarm_size]])
+        gs = np.stack([c[1] for c in conf[:swarm_size]])
         vs = np.sqrt(self.kT) * self.rng.standard_normal(xs.shape)
-        xe, _, _, _ = self._run(xs, vs, n_swarm)
-        return xe[:, :self.n_cv], (x, v)
+        xe, _, _, _, _ = self._run(xs, vs, gs, n_swarm)
+        info = self._info(c0)
+        info.pop("metric", None)
+        return self.scale * xe[:, :self.n_cv], (x, v, g), info

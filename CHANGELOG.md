@@ -9,7 +9,9 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Added
 - **String refiners** (`pathrefinement/string.py`): `MeanForceString` (restrained-mean update, Rosta et al. 2011) and
   `SwarmString` (Pan, Sezer and Roux 2008) refine a path in CV space to the minimum free-energy path. Engine-agnostic
-  (the dynamics are a callable), NumPy only, with a reference `LangevinSampler` for analytic potentials. The walker
+  (the dynamics are a callable), NumPy only, with a reference `LangevinSampler` for analytic potentials. The
+  mean-force update takes the metric tensor of the CVs from the sampler; periodic CVs, fixed or free end images and
+  sampler-reported force calls are supported. The walker
   protocol (`PathRefiner`) is unchanged and stays the default. Tests: `tests/test_string_refiners.py`. Example:
   `examples/refinement_comparison/`. Docs: `docs/string-refiners.md`, with a measured comparison of the refiners.
 

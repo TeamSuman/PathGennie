@@ -7,7 +7,7 @@ PathGennie path, and move it towards the minimum free-energy path (MFEP).
 | refiner | class | idea | reference |
 |---|---|---|---|
 | walker protocol (default) | `PathRefiner` | PathGennie walkers along a path CV, then a principal-curve consensus | this package |
-| mean-force string | `MeanForceString` | restrained sampling at each image; each image moves to its window mean | Rosta et al., JACS 133, 8934 (2011); Maragliano et al., JCP 125, 024106 (2006) |
+| mean-force string | `MeanForceString` | restrained sampling at each image; each image moves along M·(window mean − image), M the metric tensor of the CVs | Rosta et al., JACS 133, 8934 (2011); Maragliano et al., JCP 125, 024106 (2006) |
 | swarm string | `SwarmString` | short free trajectories from each restrained image; each image moves by the mean drift | Pan, Sezer, Roux, JPCB 112, 3432 (2008) |
 
 Both string refiners need NumPy only and are engine-agnostic: the dynamics are a callable.
@@ -32,16 +32,39 @@ With an MD engine, write the sampler yourself:
 
 ```python
 def restrained_mean(image, center, n_steps, state):
-    """Run n_steps restrained to `center` from `state` (None the first time); return (mean CV, new state)."""
+    """Run n_steps restrained to `center` from `state` (None the first time).
+    Return (mean CV, new state, {"metric": M, "calls": force calls spent})."""
     ...
 
 def swarm(image, center, n_equil, n_swarm, swarm_size, state):
-    """n_equil restrained steps, then swarm_size free runs of n_swarm steps; return (end CVs [swarm_size, n_cv], state)."""
+    """n_equil restrained steps, then swarm_size free runs of n_swarm steps.
+    Return (end CVs [swarm_size, n_cv], state, {"calls": force calls spent})."""
     ...
 ```
 
 `run(path, states=result.states)` continues an earlier refinement. `tol` and `patience` stop the run once the mean
 image displacement stays below `tol`; `max_calls` sets a force-call budget.
+
+## The metric tensor (read this for distances, angles and mixed units)
+
+The MFEP is defined with the metric tensor of the CVs, `M_ab = Σ_i (1/m_i) (∂cv_a/∂x_i)(∂cv_b/∂x_i)` (Maragliano
+et al. 2006). The swarm drift contains `M` by construction. The mean-force string needs it from the sampler, as the
+window average in `info["metric"]`. Without it the update follows the plain gradient in CV space: the path still
+passes through the same minima and saddles (they do not depend on `M`), but its route between them differs, and the
+two refiners no longer agree. For Cartesian CVs of atoms with equal masses `M` is the identity and can be left out.
+Only the direction of `M` is used (it is scaled to unit largest eigenvalue); raise `gain` when the eigenvalues are
+very unequal.
+
+## Periodic CVs, end images, cost
+
+- `period=[2 * np.pi, None]` marks periodic CVs (dihedrals). Displacements use the minimum image and the path is kept
+  continuous internally, so a `center` can lie outside the primary interval: the sampler wraps it, and averages
+  periodic CVs relative to the centre.
+- `fixed_ends=True` (default) neither samples nor moves the two end images. `fixed_ends=False` samples them and lets
+  them relax into their basins.
+- Cost is counted in force calls. If the sampler reports `info["calls"]` that number is used; otherwise integration
+  steps are counted. An MD engine usually spends one extra force call per started run, which matters for swarms of
+  a few steps: report it.
 
 ## Choosing parameters
 
@@ -61,13 +84,21 @@ molecular system.
 |---|---|---|---|---|
 | three 2-D model surfaces at kT = 1, 24 seeds each, threshold 0.02 from the exact MFEP | reaches it in 0 / 0 / 8 seeds (only from the mildest start on one surface, 247 000 calls) | 24 / 24 / 24 seeds, 31 000–533 000 calls (stiff restraint) | 24 / 23 / 24 seeds, 29 000–485 000 calls (5-step swarms); 80-step swarms fail | 24 / 23 / 21 seeds, 50 000–137 000 calls |
 | Br⁻ + t-BuCl, PM6, four generated seeds (E2, HCl elimination, two SN2) | 176 000, 497 000 and 1.06 million calls; one seed fails | all four pass at 72 800 calls | not run | 442 000 calls; path geometry equally close to the saddles |
-| Müller-Brown example in this repository (4 seeds) | not run | 4/4, 100 000 calls | 4/4, 119 600 calls | not run |
+| Müller-Brown example in this repository (4 seeds) | not run | 4/4, 82 800 calls | 4/4, 93 600 calls | not run |
 
-The first two rows are from the group's PathGennie QM/MM benchmark of December 2026 (model surfaces at kT = 1, and a
-semi-empirical molecular system); the last row is reproduced by `examples/refinement_comparison/`.
+The first two rows are from the group's PathGennie QM/MM benchmark of December 2026, run with research scripts, not
+with this module; the last row is reproduced by `examples/refinement_comparison/`. Three caveats on the first two rows:
+
+- **Call counting.** The benchmark counted integration steps. A started run costs one more force call, so the 5-step
+  swarms are undercounted by up to 20 % of their swarm part; the swarm numbers are lower bounds. The example row
+  counts every force call.
+- **Metric tensor.** The model surfaces use Cartesian CVs with unit masses, where `M` is the identity. The molecular
+  row used bond distances without `M`: the reported test there is the saddle (geometry and energy), which does not
+  depend on `M`; the route between stationary points was not compared with a metric-corrected string.
+- **End images.** The benchmark sampled the fixed end images as well (about 10 % of the calls of both strings).
 
 **Reading.** On these systems the mean-force string reaches the reference from every seed, and the swarm string with
-short swarms is equivalent to it in cost and accuracy. Both need a restraint stiff enough to hold each window on its
+short swarms is close to it in cost and accuracy (see the caveat on call counting). Both need a restraint stiff enough to hold each window on its
 image: with a softer restraint the mean-force string reached the threshold in only 5 / 6 / 0 seeds. The walker protocol needs no restraint set-up and works directly on a generated path, but costs more calls. The
 surface-accelerated string (Giese et al., JCTC 2024; FE-ToolKit `ndfes`) also returns the free-energy profile and is
 worth its set-up when that profile is needed anyway. A good seed still matters: all refiners converge to the channel
