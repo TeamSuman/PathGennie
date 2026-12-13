@@ -29,7 +29,8 @@ from openmm import LangevinMiddleIntegrator, Platform, unit
 from openmm.app import PME, AmberInpcrdFile, AmberPrmtopFile, HBonds, Simulation
 
 from pathgennie.core.cyclelog import build_cycle_logger
-from pathgennie.core.driver import output_options, scheme_options
+from pathgennie.core.stopsignal import run_with_stop_signal, stop_on_signal
+from pathgennie.core.driver import check_restart_from, output_options, scheme_options
 from pathgennie.core.box import FrameCoords, call_with_box
 from pathgennie.backends.amber.utils import (
     enrich_args,
@@ -110,7 +111,7 @@ def build_simulation(
     return simulation
 
 
-def run(case_dir: Path, config_name: str = "input.yaml") -> None:
+def _run(case_dir: Path, config_name: str, stop, stack) -> None:
     case_dir = case_dir.resolve()
     os.chdir(case_dir)
     cfg_model = load_config(case_dir / config_name)
@@ -230,6 +231,9 @@ def run(case_dir: Path, config_name: str = "input.yaml") -> None:
     restart_state_path = resolve_case_path(case_dir, restart_from) if restart_from else None
     if restart_state_path is not None and not restart_state_path.exists():
         raise FileNotFoundError(f"pathgennie.restart_from not found: {restart_state_path}")
+    restart_name = cfg.get("output", {}).get("restart", "restart.xml")
+    restart_path = output_dir / restart_name if restart_name else None
+    check_restart_from(restart_state_path, restart_path)
 
     equilibration_steps = int(md_cfg.get("equilibration_steps", 0))
     if restart_state_path is not None and equilibration_steps > 0:
@@ -291,8 +295,10 @@ def run(case_dir: Path, config_name: str = "input.yaml") -> None:
     else:
         trajectory_dt = save_freq * (pg_cfg["tau1_steps"] + pg_cfg["tau2_steps"]) * timestep_ps
     wrap_pbc = bool(cfg.get("output", {}).get("wrap_pbc", False))
-    restart_name = cfg.get("output", {}).get("restart", "restart.xml")
-    restart_path = output_dir / restart_name if restart_name else None
+
+    # Opt-in (pathgennie.stop_signal): the handler only sets a flag the driver checks
+    # between cycles; the run then finalises normally and exits 128+signum at the end.
+    stack.enter_context(stop_on_signal(pg_cfg.get("stop_signal"), stop))
 
     runner = PathGennieMD(
         simulation=simulation,
@@ -319,7 +325,7 @@ def run(case_dir: Path, config_name: str = "input.yaml") -> None:
         driver_options=dict(
             **scheme_options(pg_cfg),
             **output_options(
-                pg_cfg, restart_path=restart_path,
+                pg_cfg, restart_path=restart_path, stop_event=stop.event,
                 flush_fn=make_output_flusher(trajectory_path, metrics_path, topology_info,
                                              dt=trajectory_dt, wrap_pbc=wrap_pbc),
             ),
@@ -353,7 +359,9 @@ def run(case_dir: Path, config_name: str = "input.yaml") -> None:
     write_trajectory(trajectory_path, topology_info, trajectory, dt=trajectory_dt)
     write_metrics_csv(metrics_path, metrics)
 
-    if downstream:
+    if downstream and stop.received is not None:
+        print("Stopped by signal: skipping the downstream stage")
+    elif downstream:
         from pathgennie.sampling.runner import make_scalar_cv, run_downstream
         stage_cfg = dict(cfg.get(downstream, {}))
         component = stage_cfg.pop("cv_component", 0)
@@ -367,6 +375,10 @@ def run(case_dir: Path, config_name: str = "input.yaml") -> None:
     print(f"Metric samples: {len(metrics)}")
     print(f"Reactive path: {trajectory_path}")
     print(f"Metrics: {metrics_path}")
+
+
+def run(case_dir: Path, config_name: str = "input.yaml") -> None:
+    run_with_stop_signal(_run, case_dir, config_name)
 
 
 def main() -> None:

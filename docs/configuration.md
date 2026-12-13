@@ -34,9 +34,11 @@ log:          { ... }            # optional: streaming cycles.csv / trials.csv
 | `sigma` | float | — | Selection temperature (small = greedy, large = random). |
 | `temperature` | float | 300 | MD temperature (K). |
 | `save_freq` | int | 10 | Save a frame every this many cycles. |
-| `save_at` | `freq` \| `both` \| `end` | `freq` | `freq`/`both`: a frame every `save_freq` cycles. `end`: no periodic frames. In every case the **final** state (converged, `max_cycle` reached, or interrupted) is always saved as the last frame. |
-| `flush_freq` | int | `checkpoint_freq`, else 100 | Rewrite the trajectory and `metrics.csv` on disk every this many cycles (atomically), and on SIGTERM/Ctrl-C/error, so a run killed at walltime keeps its output. `0` disables. The files of a completed run are identical to the end-of-run output. |
-| `restart_from` | path | none | OpenMM: start from an XML State written by a previous run (positions, velocities, box); `initial` coordinates and `equilibration_steps` are then skipped. Chains runs without losing the final state. A checkpoint resume (`checkpoint_path`) takes precedence. |
+| `save_at` | `freq` \| `end` | `freq` | `freq`: a frame every `save_freq` cycles. `end`: no periodic frames. In every case the **final** state (converged, `max_cycle` reached, stopped or interrupted) is always saved as the last frame, unless `save_subframes` already saved it. The per-cycle progress print (`verbosity`) does not depend on `save_at`. (`both` was never released and is rejected.) |
+| `flush_freq` | int | `checkpoint_freq`, else 100 | At cycles that are multiples of this, rewrite the restart file, `metrics.csv` and the trajectory on disk (atomically), subject to `flush_interval_s`; also done on Ctrl-C/error. `0` disables periodic flushing. Each flush rewrites **all** frames, so its cost grows as O(frames). The files of a completed run are identical to the end-of-run output. |
+| `flush_interval_s` | float | 900 | Wall-clock throttle: a due flush (`cycle % flush_freq == 0`) is skipped if the previous one was less than this many seconds ago. `0` flushes at every due cycle. |
+| `stop_signal` | str \| null | null | CLI only (`pg_openmm`, `pg_amber`, `pg_gmx`): name of a signal (`TERM`, `USR1`, ...) that makes the run finish the **current cycle**, write its final state (restart file, last frame, metrics, trajectory) and exit with status `128 + signum`. Null installs no handler. See below. |
+| `restart_from` | path | none | OpenMM: start from an XML State written by a previous run (positions, velocities, box); `initial` coordinates and `equilibration_steps` are then skipped. Chains runs without losing the final state. A checkpoint resume (`checkpoint_path`) takes precedence. It must not be the same file as this run's own `output.restart` (rejected). In `escape` mode, `distance_from_start` is measured from the restart state, not from the first run's start. |
 | `target_projection` | list[float] | — | Required when `mode: target`. |
 | `escape_metric` | `distance_from_start` \| `cv0` | `distance_from_start` | Escape scoring. Shared by all three backends since v1.4; previously OpenMM hardcoded `distance_from_start` while AMBER/GROMACS used `cv0`. |
 | `reject_worse_tau2` | bool | false | Keep the sampler if the runner regresses. |
@@ -61,6 +63,33 @@ interrupted run leaves a usable one. Start the next run from it with
 structure at it. Note that each cycle's tau1 samplers draw fresh velocities by
 design, so the restarted state's velocities are preserved in the state itself but
 the first swarm re-randomises them.
+
+### Stopping cleanly before walltime (`stop_signal`)
+
+The driver never installs signal handlers. It exposes `PathGennieDriver.request_stop()`
+(or a `threading.Event` passed as `stop_event`), checked between cycles; the run
+completes the current cycle and leaves through the normal final-state path.
+
+The command-line tools install a handler only if `pathgennie.stop_signal` is set (default
+`null`, no handler). The handler just sets that flag; further signals while the run is
+finishing are ignored. If the signal already has a handler (or is ignored, or is
+handled outside Python) it is left alone and a warning is printed. After the final
+outputs are written the process exits with `128 + signum`; a downstream stage is skipped.
+
+With Slurm, have the scheduler signal the batch shell shortly before the limit, and
+forward it to the job (the grace window is yours to choose):
+
+```bash
+#SBATCH --signal=B:USR1@600      # USR1 to the batch script 600 s before walltime
+pg_openmm --case . &              # stop_signal: USR1 in input.yaml
+pid=$!; trap 'kill -USR1 $pid' USR1
+while kill -0 $pid 2>/dev/null; do wait $pid; done; wait $pid
+```
+
+(or `--signal=B:TERM@600` with `stop_signal: TERM`). The stop happens at a cycle
+boundary, so the swarm segments (`ThreadPoolExecutor` tasks) and the tau2 run of the
+current cycle in flight must **finish first**; choose a grace window longer than one
+cycle plus the final writes.
 
 ### Trial scheme: `parallel` or `serial`
 

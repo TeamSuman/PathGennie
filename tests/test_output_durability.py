@@ -83,7 +83,7 @@ def test_interrupted_run_leaves_flushed_output(tmp_path):
 
     runner = PathGennieMD(
         simulation=_sim(), projection_fn=_proj, mode="escape", convergence_fn=boom, seed=3,
-        driver_options=output_options({"flush_freq": 3}, restart_path=tmp_path / "restart.xml",
+        driver_options=output_options({"flush_freq": 3, "flush_interval_s": 0}, restart_path=tmp_path / "restart.xml",
                                       flush_fn=_flusher(tmp_path)),
     )
     with pytest.raises(RuntimeError, match="walltime"):
@@ -104,7 +104,7 @@ def test_periodic_flush_happens_during_the_run(tmp_path):
     def flush_fn(frames, metrics):
         seen.append((len(frames), len(metrics)))
 
-    runner = _runner(**output_options({"flush_freq": 3}, flush_fn=flush_fn))
+    runner = _runner(**output_options({"flush_freq": 3, "flush_interval_s": 0}, flush_fn=flush_fn))
     _run(runner, max_cycle=10, save_freq=2)
     # cycles 0, 3, 6, 9
     assert [m for _, m in seen] == [1, 4, 7, 10]
@@ -114,7 +114,7 @@ def test_flushed_files_match_end_of_run_output(tmp_path):
     pytest.importorskip("MDAnalysis")
     from pathgennie.backends.amber.utils import write_metrics_csv, write_trajectory
 
-    runner = _runner(**output_options({"flush_freq": 2}, flush_fn=_flusher(tmp_path)))
+    runner = _runner(**output_options({"flush_freq": 2, "flush_interval_s": 0}, flush_fn=_flusher(tmp_path)))
     traj, metrics = _run(runner, max_cycle=6, save_freq=2)
     write_trajectory(tmp_path / "final.dcd", TOPO, traj, dt=0.01)
     write_metrics_csv(tmp_path / "final.csv", metrics)
@@ -150,9 +150,17 @@ def test_save_at_end_keeps_only_the_final_frame():
     assert len(traj) == 1 and len(metrics) == 6
 
 
-def test_bad_save_at_rejected():
+@pytest.mark.parametrize("bad", ["sometimes", "both"])
+def test_bad_save_at_rejected(bad):
     with pytest.raises(ValueError, match="save_at"):
-        PathGennieDriver(None, None, None, **output_options({"save_at": "sometimes"}))
+        PathGennieDriver(None, None, None, **output_options({"save_at": bad}))
+
+
+def test_verbose_cycle_print_is_independent_of_save_at(capsys):
+    runner = _runner(**output_options({"save_at": "end"}))
+    runner.run(initial_pos=_pos(), tau1=5, tau2=5, max_trial=2, max_cycle=3, save_freq=1, verbosity=1)
+    out = capsys.readouterr().out
+    assert "Cycle 0:" in out and "Cycle 2:" in out
 
 
 # --- (3) restart reproduces positions and velocities exactly ----------------
@@ -206,3 +214,190 @@ def test_load_state_rejects_wrong_atom_count(tmp_path):
     engine = OpenMMEngine(sim4, temperature=300.0)
     with pytest.raises(ValueError, match="atoms"):
         engine.load_state(tmp_path / "restart.xml")
+
+
+# --- review round: stop flag, finalize robustness, throttle, resume ----------
+
+import threading  # noqa: E402
+
+
+def test_stop_event_ends_run_at_a_cycle_boundary_and_finalizes(tmp_path):
+    stop = threading.Event()
+    calls = {"n": 0}
+
+    def conv(coords):
+        calls["n"] += 1
+        if calls["n"] == 4:
+            stop.set()          # what a signal handler does
+        return False
+
+    runner = PathGennieMD(
+        simulation=_sim(), projection_fn=_proj, mode="escape", convergence_fn=conv, seed=3,
+        driver_options=output_options({}, restart_path=tmp_path / "restart.xml", stop_event=stop),
+    )
+    traj, metrics = _run(runner, max_cycle=50, save_freq=3)   # returns normally, no exception
+    assert len(metrics) == 4                                  # cycles 0..3 completed, none started after
+    assert (tmp_path / "restart.xml").exists()
+    state = openmm.XmlSerializer.deserialize((tmp_path / "restart.xml").read_text())
+    pos = state.getPositions(asNumpy=True).value_in_unit(unit.angstrom)
+    np.testing.assert_array_equal(np.asarray(traj[-1], dtype=float), pos)   # final frame = restart state
+
+
+def test_request_stop_api():
+    d = PathGennieDriver(None, None, None)
+    assert not d.stop_requested
+    d.request_stop()
+    assert d.stop_requested
+
+
+def _interrupting(K, **opts):
+    calls = {"n": 0}
+
+    def boom(coords):
+        calls["n"] += 1
+        if calls["n"] > K:
+            raise RuntimeError("walltime")
+        return False
+
+    return PathGennieMD(simulation=_sim(), projection_fn=_proj, mode="escape",
+                        convergence_fn=boom, seed=3, driver_options=opts)
+
+
+def test_flush_still_happens_when_save_frame_fails(tmp_path, monkeypatch, capsys):
+    seen = []
+    runner = _interrupting(3, **output_options({"flush_freq": 0}, restart_path=tmp_path / "r.xml",
+                                               flush_fn=lambda f, m: seen.append(len(m))))
+    # collect_seeds makes save_frame clone the anchor; make that fail only once the
+    # run has been interrupted (trials clone as well).
+    state = {"fail": False}
+    real_clone = OpenMMEngine.clone_anchor
+
+    def clone(self, handle):
+        if state["fail"]:
+            raise OSError("scratch full")
+        return real_clone(self, handle)
+
+    monkeypatch.setattr(OpenMMEngine, "clone_anchor", clone)
+    real_conv = runner.converge_fn
+
+    def conv(coords):
+        try:
+            return real_conv(coords)
+        except RuntimeError:
+            state["fail"] = True
+            raise
+
+    runner.converge_fn = conv
+    with pytest.raises(RuntimeError, match="walltime"):
+        _run(runner, max_cycle=20, save_freq=100, collect_seeds=True)
+    assert seen and seen[-1] == 4                    # flush ran despite the failing final frame
+    assert (tmp_path / "r.xml").exists()
+    assert "saving the final frame failed" in capsys.readouterr().out
+
+
+def test_failing_write_restart_does_not_fail_a_successful_run(tmp_path, monkeypatch, capsys):
+    def bad(self, handle, path):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(OpenMMEngine, "write_restart", bad)
+    runner = _runner(**output_options({}, restart_path=tmp_path / "restart.xml"))
+    traj, metrics = _run(runner, max_cycle=3)
+    assert len(metrics) == 3
+    assert "writing the restart file failed" in capsys.readouterr().out
+
+
+def test_failing_write_restart_does_not_skip_flush_on_interrupt(tmp_path, monkeypatch):
+    def bad(self, handle, path):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(OpenMMEngine, "write_restart", bad)
+    seen = []
+    runner = _interrupting(2, **output_options({"flush_freq": 0}, restart_path=tmp_path / "r.xml",
+                                               flush_fn=lambda f, m: seen.append(len(m))))
+    with pytest.raises(RuntimeError, match="walltime"):
+        _run(runner, max_cycle=20)
+    assert seen == [3]
+
+
+class _SpyLogger:
+    def __init__(self, fail_at=None):
+        self.closed = False
+        self.fail_at = fail_at
+
+    def log_trials(self, cycle, rows):
+        pass
+
+    def log_cycle(self, row, coords=None):
+        if row["cycle"] == self.fail_at:
+            raise RuntimeError("log boom")
+
+    def close(self):
+        self.closed = True
+
+
+def test_logger_closed_and_anchor_still_valid_when_a_cycle_fails(tmp_path):
+    spy = _SpyLogger(fail_at=2)
+    runner = _runner(**output_options({}, restart_path=tmp_path / "restart.xml"), cycle_logger=spy)
+    with pytest.raises(RuntimeError, match="log boom"):
+        _run(runner, max_cycle=10)
+    assert spy.closed
+    # The failure came between the swarm and the anchor update: the committed anchor
+    # must not have been released, so the restart file is the last committed state.
+    assert (tmp_path / "restart.xml").exists()
+
+
+def test_flush_interval_throttles_flushes():
+    seen = []
+    runner = _runner(**output_options({"flush_freq": 1, "flush_interval_s": 3600},
+                                      flush_fn=lambda f, m: seen.append(len(m))))
+    _run(runner, max_cycle=6)
+    assert seen == []        # nothing due within the interval
+
+
+def test_flush_and_checkpoint_resume_frame_counts(tmp_path):
+    pytest.importorskip("h5py")
+    ck = str(tmp_path / "ck.h5")
+    flushed = []
+    runner = _interrupting(7, **output_options({"flush_freq": 2, "flush_interval_s": 0},
+                                               flush_fn=lambda f, m: flushed.append((len(f), len(m)))))
+    with pytest.raises(RuntimeError, match="walltime"):
+        _run(runner, max_cycle=10, save_freq=2, checkpoint_path=ck, checkpoint_freq=3)
+    # cycles 0..7 done; frames at 0,2,4,6 plus the extra final frame of cycle 7
+    assert flushed[-1] == (5, 8)
+
+    runner2 = _runner(**output_options({}))
+    traj, metrics = _run(runner2, max_cycle=10, save_freq=2, checkpoint_path=ck, checkpoint_freq=3)
+    # checkpoint at cycle 6 (4 frames kept; the extra final frame is truncated), resume
+    # at cycle 7: frames at 8 plus the final cycle 9
+    assert len(metrics) == 10
+    assert len(traj) == 6
+    import h5py
+    with h5py.File(ck, "r") as f:
+        assert f["trajectory"].shape[0] == len(traj)      # storage closed, consistent with the result
+
+
+def test_restart_from_same_as_restart_output_rejected(tmp_path):
+    from pathgennie.core.driver import check_restart_from
+
+    p = tmp_path / "restart.xml"
+    p.write_text("x")
+    with pytest.raises(ValueError, match="same file"):
+        check_restart_from(p, tmp_path / "sub" / ".." / "restart.xml")
+    check_restart_from(p, tmp_path / "other.xml")
+    check_restart_from(p, None)
+    check_restart_from(None, p)
+
+
+def test_gromacs_write_restart_removes_stale_cpt(tmp_path):
+    from pathgennie.backends.gromacs.pg_gmx import CoreGromacsEngine
+
+    src = tmp_path / "a.gro"
+    src.write_text("gro")
+    dst = tmp_path / "out" / "restart.gro"
+    dst.parent.mkdir()
+    dst.with_suffix(".cpt").write_text("stale")
+    CoreGromacsEngine.write_restart(None, str(src), dst)
+    assert dst.read_text() == "gro" and not dst.with_suffix(".cpt").exists()
+    src.with_suffix(".cpt").write_text("cpt")
+    CoreGromacsEngine.write_restart(None, str(src), dst)
+    assert dst.with_suffix(".cpt").read_text() == "cpt"

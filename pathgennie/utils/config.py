@@ -99,11 +99,17 @@ class PathGennieConfig(BaseModel):
         description="Save a full restart checkpoint every N cycles (0 = disabled). "
                     "Typically much larger than save_freq."
     )
-    save_at: Optional[Literal["freq", "both", "end"]] = Field(
-        None, description="freq/both: periodic frames + the always-saved final frame; end: final frame only")
+    save_at: Optional[Literal["freq", "end"]] = Field(
+        None, description="freq: periodic frames + the always-saved final frame; end: final frame only")
     flush_freq: Optional[int] = Field(
         None, ge=0,
         description="Flush trajectory/metrics to disk every N cycles (default: checkpoint_freq, else 100; 0 = off)")
+    flush_interval_s: Optional[float] = Field(
+        None, ge=0,
+        description="Minimum wall-clock seconds between flushes (default 900; 0 = flush every flush_freq cycles)")
+    stop_signal: Optional[str] = Field(
+        None, description="CLI only: signal name (e.g. TERM, USR1) that makes the run finish the current cycle, "
+                          "write its final state and exit with 128+signum. Default null = no handler installed")
     restart_from: Optional[str] = Field(
         None, description="OpenMM: start from this XML State (positions, velocities, box) written by a previous run")
     overwrite: Optional[bool] = Field(

@@ -436,11 +436,22 @@ def make_output_flusher(
         os.replace(tmp, path)
 
     def flush(frames: np.ndarray, metrics: np.ndarray) -> None:
-        if len(frames) > 0:
-            out = wrap_frames_pbc(frames, topology_info) if wrap_pbc else frames
-            _atomic(trajectory_path, lambda t: write_trajectory(t, topology_info, out, dt=dt))
+        # metrics first (tiny, always valid), then the trajectory (O(frames) rewrite);
+        # a failure of one does not prevent the other.
+        errors = []
         if len(metrics) > 0:
-            _atomic(metrics_path, lambda t: write_metrics_csv(t, metrics))
+            try:
+                _atomic(metrics_path, lambda t: write_metrics_csv(t, metrics))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+        if len(frames) > 0:
+            try:
+                out = wrap_frames_pbc(frames, topology_info) if wrap_pbc else frames
+                _atomic(trajectory_path, lambda t: write_trajectory(t, topology_info, out, dt=dt))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+        if errors:
+            raise errors[0]
 
     return flush
 

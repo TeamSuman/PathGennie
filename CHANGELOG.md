@@ -9,18 +9,39 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 - **Output is no longer written only at the end** (PG-021). The shared driver calls a
   backend flush hook every `pathgennie.flush_freq` cycles (default: `checkpoint_freq`,
-  else 100) and on interruption (SIGTERM is turned into a clean unwind in the main
-  thread), rewriting the trajectory and `metrics.csv` atomically for the OpenMM, AMBER
-  and GROMACS backends. A run killed at walltime now leaves its frames and metrics.
+  else 100; at most once per `flush_interval_s`, default 900 s, because each flush
+  rewrites all frames, O(frames)) and on interruption: restart file first, then
+  `metrics.csv`, then the trajectory, atomically, for the OpenMM, AMBER and GROMACS
+  backends. Every finalize step is best effort (a failure only warns and never skips the
+  others or fails a successful run); the HDF5 checkpoint and cycle log are closed on
+  every exit path. A run killed at walltime now leaves its frames and metrics.
+- **Clean stop at walltime**: the driver installs no signal handlers. It exposes
+  `request_stop()` / a `stop_event` checked between cycles; the run finishes the current
+  cycle and finalizes normally. The `pg_*` CLIs install a handler only when
+  `pathgennie.stop_signal` is set (e.g. `USR1` with `#SBATCH --signal=B:USR1@600`), leave
+  a pre-existing handler alone, and exit with `128+signum` after writing the outputs.
+- The committed anchor is no longer released before `anchor` is reassigned (an error in
+  that window left a dangling handle).
 - **The final state is no longer lost** (PG-022). The last structure is always saved
   as a frame (previously skipped when `max_cycle` was not a multiple of `save_freq`),
   and a restart file (`restart.xml` / `restart.rst7` / `restart.gro`, see
-  `output.restart`) records the final anchor with velocities and box.
+  `output.restart`) records the final anchor with velocities and box. GROMACS removes a
+  stale `restart.cpt` when the current anchor has none.
+
+### Changed
+- Consequences of the always-saved final frame: when `max_cycle` (or convergence/stop) is
+  not a save cycle the last frame is an **extra trailing frame**, so frame spacing is
+  uneven at the end and the frame index no longer maps to `cycle // save_freq` for the
+  last frame; with `collect_seeds` there is one extra seed, aligned with that frame.
+  With `save_subframes` the final frame is not added again when already saved.
+- The verbose per-cycle print (`verbosity`) no longer depends on `save_at`.
 
 ### Added
 - `pathgennie.restart_from` (OpenMM): start a run from a previous run's XML restart
-  State, preserving positions, velocities and box. `pathgennie.save_at: end` keeps
-  only the final frame; `flush_freq` controls flushing.
+  State, preserving positions, velocities and box (refused if it is this run's own restart
+  output; `distance_from_start` is then measured from the restart state).
+  `pathgennie.save_at: end` keeps only the final frame; `flush_freq`/`flush_interval_s`
+  control flushing.
 - **Optional cost controls for `PathRefiner.refine`** (PG-001), all off by default:
   `max_total_evals` (stop cleanly, return the best path so far, `budget_hit=True`),
   `max_walker_evals` (per-walker cap) and `stall_steps`/`stall_tol` (drop walkers

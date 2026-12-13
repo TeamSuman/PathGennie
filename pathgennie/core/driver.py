@@ -46,13 +46,16 @@ Correctness fixes relative to the original backends:
   interrupted (it used to be skipped when ``cycle % save_freq != 0``) -- and the
   final anchor state is written to a restart file when the engine supports it
   (``engine.write_restart``);
-* frames and metrics are flushed to disk every ``flush_freq`` cycles via ``flush_fn``,
-  so a run killed at walltime leaves its output behind;
+* frames and metrics are flushed to disk every ``flush_freq`` cycles (at most once per
+  ``flush_interval_s`` seconds) via ``flush_fn``, so a run killed at walltime leaves
+  its output behind; ``request_stop()`` ends a run cleanly at a cycle boundary;
 * trial handles are released each cycle so scratch usage stays bounded.
 """
 
 from __future__ import annotations
 
+import threading
+import time
 from dataclasses import dataclass
 from typing import Callable, List, Optional
 
@@ -98,20 +101,38 @@ def scheme_options(pg_cfg: dict) -> dict:
     return opts
 
 
-def output_options(pg_cfg: dict, restart_path=None, flush_fn=None) -> dict:
+def output_options(pg_cfg: dict, restart_path=None, flush_fn=None, stop_event=None) -> dict:
     """Driver keyword arguments for output durability, from the ``pathgennie:`` block.
 
     ::
 
-        save_at: freq        # freq | both (periodic frames + final frame) | end (final frame only)
+        save_at: freq        # freq (periodic frames + final frame) | end (final frame only)
         flush_freq: 100      # cycles between on-disk flushes (default: checkpoint_freq, else 100; 0 = off)
+        flush_interval_s: 900  # ...but not more often than this many seconds (0 = every flush_freq cycles)
     """
 
     save_at = pg_cfg.get("save_at") or "freq"
-    opts = {"save_at": save_at, "restart_path": restart_path, "flush_fn": flush_fn}
+    opts = {"save_at": save_at, "restart_path": restart_path, "flush_fn": flush_fn,
+            "stop_event": stop_event}
     if pg_cfg.get("flush_freq") is not None:
         opts["flush_freq"] = int(pg_cfg["flush_freq"])
+    if pg_cfg.get("flush_interval_s") is not None:
+        opts["flush_interval_s"] = float(pg_cfg["flush_interval_s"])
     return opts
+
+
+def check_restart_from(restart_from, restart_path) -> None:
+    """Refuse a ``restart_from`` file that this run would overwrite as its own restart
+    output: the run would replace its starting state while it is being read, and a
+    crash would leave no copy of the state it started from."""
+    if restart_from is None or restart_path is None:
+        return
+    from pathlib import Path
+
+    if Path(restart_from).resolve() == Path(restart_path).resolve():
+        raise ValueError(
+            f"pathgennie.restart_from ({restart_from}) is the same file as this run's restart "
+            f"output ({restart_path}); copy it elsewhere or set output.restart to a different name")
 
 
 @dataclass
@@ -151,9 +172,11 @@ class PathGennieDriver:
         flush_freq: Optional[int] = None,
         flush_fn: Optional[Callable[[np.ndarray, np.ndarray], None]] = None,
         restart_path: Optional[str] = None,
+        flush_interval_s: float = 900.0,
+        stop_event: Optional[threading.Event] = None,
     ):
-        if save_at not in ("freq", "both", "end"):
-            raise ValueError(f"save_at must be 'freq', 'both' or 'end', not {save_at!r}")
+        if save_at not in ("freq", "end"):
+            raise ValueError(f"save_at must be 'freq' or 'end', not {save_at!r}")
         if scheme not in ("parallel", "serial"):
             raise ValueError(f"scheme must be 'parallel' or 'serial', not {scheme!r}")
         if accept not in ("record", "anchor"):
@@ -184,40 +207,33 @@ class PathGennieDriver:
         self.min_gain = float(min_gain)
         self.cycle_logger = cycle_logger
         # Output durability (PG-021/PG-022). ``save_at='end'`` keeps only the final
-        # frame (no periodic ones); 'freq' and 'both' are the same: periodic frames
-        # plus the always-written final frame. ``flush_fn(frames, metrics)`` is
-        # called every ``flush_freq`` cycles (default: the checkpoint interval, else
-        # 100) and on interruption, so a run killed at walltime leaves its frames
-        # and metrics on disk. ``restart_path`` receives the final anchor state
-        # (positions, velocities, box) via ``engine.write_restart`` when the engine
-        # provides it.
+        # frame (no periodic ones); 'freq' keeps periodic frames plus the
+        # always-written final frame. ``flush_fn(frames, metrics)`` is called at
+        # cycle boundaries where ``cycle % flush_freq == 0`` (default: the
+        # checkpoint interval, else 100) *and* at least ``flush_interval_s`` seconds
+        # have passed since the last flush (each flush rewrites all frames, O(frames)),
+        # and when the run is interrupted. ``restart_path`` receives the final anchor
+        # state (positions, velocities, box) via ``engine.write_restart`` when the
+        # engine provides it.
         self.save_at = save_at
         self.flush_freq = None if flush_freq is None else max(0, int(flush_freq))
+        self.flush_interval_s = max(0.0, float(flush_interval_s))
         self.flush_fn = flush_fn
         self.restart_path = None if restart_path is None else str(restart_path)
+        # Clean-stop flag, checked at the cycle boundary. The driver installs no
+        # signal handlers; see pathgennie.core.stopsignal for the CLI opt-in.
+        self._stop_event = stop_event if stop_event is not None else threading.Event()
+        self.stopped_early = False
 
-    @staticmethod
-    def _install_sigterm_handler():
-        """Turn SIGTERM (scheduler walltime warning) into KeyboardInterrupt so the
-        run unwinds through its final-state writer. Main thread only; returns a
-        restore callable."""
-        import signal
-        import threading
+    def request_stop(self) -> None:
+        """Ask the run to stop cleanly: the current cycle completes, then the run
+        exits through the normal finalize path and returns its results as usual.
+        Safe to call from a signal handler or another thread."""
+        self._stop_event.set()
 
-        if threading.current_thread() is not threading.main_thread():
-            return lambda: None
-        try:
-            previous = signal.getsignal(signal.SIGTERM)
-            if previous not in (signal.SIG_DFL, None):
-                return lambda: None  # someone else owns SIGTERM; leave it
-
-            def _handler(signum, frame):
-                raise KeyboardInterrupt("SIGTERM")
-
-            signal.signal(signal.SIGTERM, _handler)
-        except (ValueError, OSError):  # pragma: no cover - restricted environments
-            return lambda: None
-        return lambda: signal.signal(signal.SIGTERM, previous)
+    @property
+    def stop_requested(self) -> bool:
+        return self._stop_event.is_set()
 
     def _seed(self) -> int:
         return int(self.rng.integers(1, 2_147_483_647))
@@ -457,25 +473,65 @@ class PathGennieDriver:
         if eff_flush is None:
             eff_flush = ckpt_freq if ckpt_freq > 0 else 100
 
+        def warn(what: str, exc: BaseException) -> None:
+            print(f"Warning: {what} failed ({type(exc).__name__}: {exc})")
+
         def write_restart() -> None:
             writer = getattr(self.engine, "write_restart", None)
             if self.restart_path is None or writer is None:
                 return
-            writer(anchor, self.restart_path)
+            try:
+                writer(anchor, self.restart_path)
+            except Exception as exc:  # noqa: BLE001 - best effort, never fails the run
+                warn("writing the restart file", exc)
+
+        def flush_outputs() -> None:
+            if self.flush_fn is None:
+                return
+            try:
+                self.flush_fn(np.asarray(trajectory), np.asarray(metric_history))
+            except Exception as exc:  # noqa: BLE001 - best effort
+                warn("flushing frames/metrics", exc)
 
         def flush() -> None:
-            if self.flush_fn is not None:
-                self.flush_fn(np.asarray(trajectory), np.asarray(metric_history))
+            # restart file first (small, most valuable), then metrics + trajectory
+            # (the flush_fn writes metrics before the trajectory).
             write_restart()
+            flush_outputs()
 
         def finalize(do_flush: bool) -> None:
-            """Always keep the final state: last frame (if not already saved) and restart file."""
+            """Keep the final state; every step is separate and best effort.
+
+            Order: restart file, last frame/seed (if not already saved), then (only
+            when interrupted -- on the normal path the caller writes the outputs)
+            metrics + trajectory."""
+            write_restart()
             if last_cycle_done is not None and last_saved_cycle != last_cycle_done:
-                save_frame(anchor_coords, anchor, anchor_metric)
+                try:
+                    save_frame(anchor_coords, anchor, anchor_metric)
+                except Exception as exc:  # noqa: BLE001
+                    warn("saving the final frame", exc)
             if do_flush:
-                flush()
-            else:
-                write_restart()
+                flush_outputs()
+
+        closed = False
+
+        def close_outputs() -> None:
+            """Close the HDF5 checkpoint and the cycle log (each guarded, idempotent)."""
+            nonlocal closed
+            if closed:
+                return
+            closed = True
+            if storage is not None:
+                try:
+                    storage.close()
+                except Exception as exc:  # noqa: BLE001
+                    warn("closing the checkpoint file", exc)
+            if self.cycle_logger is not None:
+                try:
+                    self.cycle_logger.close()
+                except Exception as exc:  # noqa: BLE001
+                    warn("closing the cycle log", exc)
 
         # The record is the highest committed metric so far (the serial scheme's
         # default acceptance threshold; also logged for the parallel scheme).
@@ -484,9 +540,16 @@ class PathGennieDriver:
         n_quarantined = 0
         n_censored = 0
         last_cycle_done: Optional[int] = None
-        restore_sigterm = self._install_sigterm_handler()
+        last_flush_t = time.monotonic()
         try:
             for cycle in range(start_cycle, max_cycle):
+                if self._stop_event.is_set():
+                    # Stop requested (CLI signal handler or request_stop()): the
+                    # previous cycle is complete and committed; finish normally.
+                    self.stopped_early = True
+                    if self.verbosity:
+                        print(f"Stop requested: ending before cycle {cycle}")
+                    break
                 previous_anchor = anchor
 
                 if self.scheme == "parallel":
@@ -578,9 +641,6 @@ class PathGennieDriver:
                     # creates a discontinuous trajectory because the intervening committed
                     # segments are skipped.
                     need_replay = self.save_subframes and self.save_at != "end" and new_anchor != previous_anchor
-                    if not need_replay:
-                        if new_anchor != previous_anchor and previous_anchor != initial_handle:
-                            self.engine.release(previous_anchor)
 
                 if self.cycle_logger is not None:
                     self.cycle_logger.log_trials(cycle, trial_rows)
@@ -596,6 +656,15 @@ class PathGennieDriver:
                     ), coords=coords)
 
                 anchor, anchor_coords, anchor_cv, anchor_metric = new_anchor, coords, cv, metric
+                # The committed anchor is valid at every instant: the replaced one is
+                # released only now that ``anchor`` points at its successor (unless the
+                # subframe replay below still needs it).
+                if (not need_replay and new_anchor != previous_anchor
+                        and previous_anchor != initial_handle):
+                    self.engine.release(previous_anchor)
+                if (self.save_subframes and self.save_at != "end" and new_anchor == previous_anchor
+                        and len(trajectory) > 0):
+                    last_saved_cycle = cycle   # anchor unchanged: already the last saved state
                 metric_history.append(metric)
                 record = max(record, metric)
                 last_cycle_done = cycle
@@ -643,16 +712,15 @@ class PathGennieDriver:
                             self.engine.release(previous_anchor)
                     last_saved_cycle = cycle
 
-                if cycle % save_freq == 0 and self.save_at != "end":
-                    if not self.save_subframes:
-                        save_frame(coords, anchor, metric)
-                        last_saved_cycle = cycle
-                    if self.verbosity:
-                        extra = ""
-                        if self.scheme == "serial":
-                            extra = (f", probes={info['n_trials']}" + (" (censored)" if info["censored"] else "")
-                                     + f", record={record:.4f}")
-                        print(f"Cycle {cycle}: metric={metric:.4f}{extra}, CV={cv}")
+                if cycle % save_freq == 0 and self.save_at != "end" and not self.save_subframes:
+                    save_frame(coords, anchor, metric)
+                    last_saved_cycle = cycle
+                if cycle % save_freq == 0 and self.verbosity:
+                    extra = ""
+                    if self.scheme == "serial":
+                        extra = (f", probes={info['n_trials']}" + (" (censored)" if info["censored"] else "")
+                                 + f", record={record:.4f}")
+                    print(f"Cycle {cycle}: metric={metric:.4f}{extra}, CV={cv}")
 
                 if ckpt_freq > 0 and cycle % ckpt_freq == 0 and storage is not None:
                     storage.save_checkpoint(
@@ -665,8 +733,10 @@ class PathGennieDriver:
                         metric_history=metric_history,
                     )
 
-                if eff_flush > 0 and cycle % eff_flush == 0:
+                if (eff_flush > 0 and cycle % eff_flush == 0
+                        and time.monotonic() - last_flush_t >= self.flush_interval_s):
                     flush()
+                    last_flush_t = time.monotonic()
 
                 if call_with_box(self.convergence_fn, coords):
                     converged_at = cycle
@@ -675,17 +745,19 @@ class PathGennieDriver:
                         print(f"Converged at cycle {cycle}")
                     break
         except BaseException:
-            # Interrupted (walltime SIGTERM, Ctrl-C, or an engine failure): the
-            # anchor is only advanced at the end of a cycle, so it is a complete,
-            # consistent state. Persist what exists before propagating.
+            # Interrupted (Ctrl-C or an engine failure): the anchor is only advanced
+            # at the end of a cycle, so it is a complete, consistent state. Persist
+            # what exists, release the files, then propagate.
             try:
                 finalize(do_flush=True)
-            except Exception as exc:  # noqa: BLE001 - never mask the original error
-                print(f"Warning: could not write final state after interruption: {exc}")
+            finally:
+                close_outputs()
             raise
-        finally:
-            restore_sigterm()
-        finalize(do_flush=False)
+        try:
+            finalize(do_flush=False)
+        except BaseException:
+            close_outputs()
+            raise
 
         if n_quarantined:
             # Always reported, not gated on verbosity: silently dropping trials
@@ -699,10 +771,7 @@ class PathGennieDriver:
             tail = f" (converged at {converged_at})" if converged_at is not None else ""
             print(f"Final metric: {anchor_metric:.4f}{tail}")
 
-        if storage is not None:
-            storage.close()
-        if self.cycle_logger is not None:
-            self.cycle_logger.close()
+        close_outputs()
 
         if collect_seeds:
             return np.asarray(trajectory), np.asarray(metric_history), seed_handles
