@@ -10,7 +10,7 @@ import numpy as np
 from pathgennie.core.driver import PathGennieDriver
 from pathgennie.core.parallel import SerialExecutor
 from pathgennie.core.progress import EscapeMetric
-from tests.test_driver_first_accept import ScriptedEngine
+from test_driver_first_accept import ScriptedEngine
 
 
 def _run(tmp_path, engine, **kw):
