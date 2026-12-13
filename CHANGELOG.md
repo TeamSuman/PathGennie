@@ -6,6 +6,21 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+- **Behaviour changes from the seeding/refinement review fixes** (results are not
+  comparable across this change):
+  - With `reproducible=True`, no engine seed and a user-seeded primary integrator,
+    clones are now randomly seeded (they were integrator seed + i).
+  - Seeded CLI runs get different thermostat streams than before (Context seeds are now
+    `SeedSequence`-derived).
+  - Refinement runs that set `max_walker_evals` / `max_total_evals` give different
+    consensus paths, because truncated walkers are now dropped.
+  - Refinement: when every walker of an iteration is truncated the iteration is not
+    counted and the loop stops (`n_iterations_run == len(path_history) - 1`);
+    `budget_hit` is set only when the cap came from the `max_total_evals` share, not
+    from `max_walker_evals`.
+- Deferred: F5 (throttling the flush cost) is not part of this change.
+
 ### Fixed
 - **Seeding and robustness review fixes.** The OpenMM CLI now seeds the primary
   Langevin integrator (`build_simulation(seed=...)`) when `reproducible_md` is on and a

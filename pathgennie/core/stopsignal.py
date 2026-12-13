@@ -66,8 +66,8 @@ def stop_on_signal(name, state: StopSignal) -> Iterator[StopSignal]:
       disposition: a Python handler, ``SIG_IGN`` or a non-Python handler
       (``signal.getsignal`` returns ``None``) belongs to someone else and is left
       alone, with a warning.
-    * A repeated signal is ignored (it just re-sets the flag): the run is already
-      finishing its cycle and writing its final state.
+    * A repeated signal is ignored (the handler returns at once without touching the
+      event): the run is already finishing its cycle and writing its final state.
     * On exit the previous handler is restored, never ``signal.signal(sig, None)``.
     """
     sig = resolve_signal(name)

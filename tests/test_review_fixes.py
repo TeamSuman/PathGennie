@@ -187,3 +187,37 @@ def test_pool_is_terminated_on_exception(monkeypatch):
     with pytest.raises(KeyboardInterrupt):
         ref._collect_trajectories(cv, path[0], 0)
     assert events == ["terminate", "join"]
+
+
+def _truncating_run(**cfg_kw):
+    from tests.test_refiner_budget import CYCLE, _cfg, _path
+    import pathrefinement.refiner as rmod
+    path, mb = _path()
+    return CYCLE, rmod.PathRefiner(mb, _cfg(**cfg_kw)).refine(path)
+
+
+def test_walker_cap_truncation_is_not_a_budget_hit(capsys):
+    from tests.test_refiner_budget import CYCLE
+    cyc, res = _truncating_run(max_walker_evals=2 * CYCLE, max_total_evals=10**9)
+    assert not res.budget_hit
+    assert res.n_walkers_truncated > 0
+    assert res.n_iterations_run == 0 and len(res.path_history) == 1
+    assert "max_walker_evals" in capsys.readouterr().out
+
+
+def test_all_truncated_without_total_does_not_count_an_iteration(capsys):
+    from tests.test_refiner_budget import CYCLE
+    cyc, res = _truncating_run(max_walker_evals=2 * CYCLE, n_iterations=3)
+    assert not res.budget_hit
+    assert res.n_iterations_run == 0
+    assert res.n_iterations_run == len(res.path_history) - 1
+    assert "truncated" in capsys.readouterr().out
+
+
+def test_all_truncated_by_budget_share_is_a_budget_hit(capsys):
+    from tests.test_refiner_budget import CYCLE
+    # Share per walker (2 cycles) is below what a walker needs to finish.
+    cyc, res = _truncating_run(max_total_evals=6 * CYCLE)
+    assert res.n_iterations_run == 0 and len(res.path_history) == 1
+    assert res.n_walkers_truncated > 0 and res.budget_hit
+    assert "budget share" in capsys.readouterr().out

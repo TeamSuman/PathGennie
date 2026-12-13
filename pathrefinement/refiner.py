@@ -258,6 +258,7 @@ class PathRefiner:
         self.n_truncated = 0         # walkers dropped for stopping on an eval cap
         self.nn_backend_resolved: Optional[str] = None
         self.budget_exhausted = False
+        self._share_capped = False
         # Parent keeps one simulation for quick CV evaluation -- only meaningful
         # for the built-in OpenMM path, so skip it when a sampler is injected.
         self.simulation = (
@@ -326,6 +327,8 @@ class PathRefiner:
             return out
 
         def make_args(trj_idx, cap):
+            if cap is not None and (cfg.max_walker_evals is None or cap < cfg.max_walker_evals):
+                self._share_capped = True  # this walker's cap comes from the budget share
             if cfg.max_walker_evals is not None:
                 cap = cfg.max_walker_evals if cap is None else min(cap, cfg.max_walker_evals)
             return (self.potential, cfg, path_cv, start_pt,
@@ -408,6 +411,7 @@ class PathRefiner:
         self.n_stalled = 0
         self.n_truncated = 0
         self.budget_exhausted = False
+        self._share_capped = False
         total = self.config.max_total_evals
 
         for it in range(self.config.n_iterations):
@@ -442,10 +446,19 @@ class PathRefiner:
             if self.budget_exhausted:
                 budget_hit = True
             if not traj_list:
-                if total is not None and self.n_truncated > n_trunc_before:
-                    budget_hit = True  # every walker was cut short by its budget share
-                    n_run -= 1         # no usable iteration happened
-                if not budget_hit:
+                if self.n_truncated > n_trunc_before:
+                    # Every walker was cut short by its cap: no usable iteration
+                    # happened, and each further one would be truncated identically,
+                    # so stop instead of repeating it.
+                    n_run -= 1
+                    if self._share_capped:
+                        budget_hit = True  # the cap was the budget share
+                        print("Warning: all walkers were truncated by their budget share; "
+                              "stopping (increase max_total_evals).")
+                    else:
+                        print("Warning: all walkers were truncated by max_walker_evals; "
+                              "stopping (increase max_walker_evals).")
+                elif not budget_hit:
                     print("Warning: No trajectories generated.")
                 break
 
