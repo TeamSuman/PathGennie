@@ -30,6 +30,7 @@ from dataclasses import dataclass
 from typing import Callable, List, Optional
 
 import json
+import os
 import warnings
 
 import numpy as np
@@ -124,13 +125,15 @@ class PathGennieDriver:
         """Restore the selection memory on resume. The counts are in ``<checkpoint>.memory.json``, written with every
         checkpoint. Without a side file of the same cycle they are rebuilt from the saved frames, which is only an
         approximation (the start is missing, frames exist every save_freq cycles only, and subframes count too)."""
-        import os
         side = f"{checkpoint_path}.memory.json"
         if os.path.exists(side):
-            with open(side) as fh:
-                state = json.load(fh)
+            try:
+                with open(side) as fh:
+                    state = json.load(fh)
+            except (OSError, ValueError):                              # unreadable or truncated: rebuild below
+                state = {}
             if int(state.get("cycle", -1)) == int(cycle):
-                self.memory.load_state(state)
+                self.memory.load_state(state)                          # raises on another cell or weight
                 return True
         for frame in trajectory:
             self.memory.add(frame)
@@ -510,8 +513,10 @@ class PathGennieDriver:
                     metric_history=metric_history,
                 )
                 if self.memory is not None:
-                    with open(f"{checkpoint_path}.memory.json", "w") as fh:
+                    side = f"{checkpoint_path}.memory.json"            # written whole, then renamed: never half a file
+                    with open(side + ".tmp", "w") as fh:
                         json.dump({"cycle": int(cycle), **self.memory.state()}, fh)
+                    os.replace(side + ".tmp", side)
 
             if self.convergence_fn(coords):
                 converged_at = cycle

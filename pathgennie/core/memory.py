@@ -56,9 +56,15 @@ class SelectionMemory:
         self.total += 1
 
     def state(self) -> dict:
-        """The counts in a JSON-friendly form (for the checkpoint side file)."""
-        return {"cells": [list(k) for k in self.counts], "counts": list(self.counts.values()), "total": self.total}
+        """The counts in a JSON-friendly form (for the checkpoint side file), with cell and weight for a check on resume."""
+        return {"cells": [list(k) for k in self.counts], "counts": list(self.counts.values()), "total": self.total,
+                "cell": [float(c) for c in np.atleast_1d(self.cell)], "weight": float(self.weight)}
 
     def load_state(self, state: dict) -> None:
+        """Restore counts written by :meth:`state`. Raises ValueError if they were made with another cell or weight."""
+        if "cell" in state and not np.allclose(np.atleast_1d(state["cell"]), np.atleast_1d(self.cell)):
+            raise ValueError(f"selection memory: saved counts used cell {state['cell']}, this memory has {np.atleast_1d(self.cell).tolist()}")
+        if "weight" in state and not np.isclose(float(state["weight"]), float(self.weight)):
+            raise ValueError(f"selection memory: saved counts used weight {state['weight']}, this memory has {self.weight}")
         self.counts = {tuple(int(i) for i in k): int(n) for k, n in zip(state["cells"], state["counts"])}
         self.total = int(state["total"])

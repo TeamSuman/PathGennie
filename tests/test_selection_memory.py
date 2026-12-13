@@ -141,3 +141,28 @@ def test_bad_weight_cell_and_features_are_refused():
         SelectionMemory(X0, cell=[0.1, 0.1], weight=0.1).add([[0.1, 0, 0]])
     with pytest.raises(ValueError):
         SelectionMemory(lambda c: np.array([np.nan]), cell=0.1, weight=0.1).add([[0.1, 0, 0]])
+
+
+@pytest.mark.parametrize("damage", ["truncated", "stale"])
+def test_resume_with_a_truncated_or_stale_side_file_rebuilds_and_warns(tmp_path, damage):
+    pytest.importorskip("h5py")
+    mem, resume = _resume_case(tmp_path, drop_side_file=False)
+    side = tmp_path / "ck.h5.memory.json"
+    if damage == "truncated":
+        side.write_text(side.read_text()[:20])
+    else:
+        state = json.loads(side.read_text()); state["cycle"] -= 1; side.write_text(json.dumps(state))
+    with pytest.warns(RuntimeWarning, match="rebuilt from the"):
+        resume()
+    assert not (tmp_path / "ck.h5.memory.json.tmp").exists()
+
+
+def test_resume_with_another_cell_or_weight_is_refused(tmp_path):
+    pytest.importorskip("h5py")
+    _resume_case(tmp_path, drop_side_file=False)
+    state = json.loads((tmp_path / "ck.h5.memory.json").read_text())
+    assert state["cell"] == [0.01] and state["weight"] == 0.1
+    with pytest.raises(ValueError, match="cell"):
+        SelectionMemory(X0, cell=0.02, weight=0.1).load_state(state)
+    with pytest.raises(ValueError, match="weight"):
+        SelectionMemory(X0, cell=0.01, weight=0.2).load_state(state)
