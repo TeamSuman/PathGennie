@@ -78,14 +78,14 @@ def test_derive_context_seed_decorrelates_consecutive_seeds():
 
 
 def test_reproducible_without_seed_leaves_clones_random():
-    from tests.test_openmm_engine import _build_reference_simulation  # noqa: PLC0415
+    from test_openmm_engine import _build_reference_simulation  # noqa: PLC0415
     e = OpenMMEngine(_build_reference_simulation("langevin"), temperature=300.0,
                      n_workers=3, reproducible=True)
     assert [c.getIntegrator().getRandomNumberSeed() for c in e._contexts[1:]] == [0, 0]
 
 
 def test_clone_seeds_use_derived_seeds():
-    from tests.test_openmm_engine import _build_reference_simulation  # noqa: PLC0415
+    from test_openmm_engine import _build_reference_simulation  # noqa: PLC0415
     e = OpenMMEngine(_build_reference_simulation("langevin"), temperature=300.0,
                      n_workers=3, reproducible=True, seed=11)
     got = [c.getIntegrator().getRandomNumberSeed() for c in e._contexts[1:]]
@@ -131,7 +131,7 @@ def test_repeated_signal_does_not_call_event_set_again():
 # --- F7 / F8 / F9: refinement -------------------------------------------------
 
 def test_refinement_metadata_has_resolved_backend_and_truncated_count(tmp_path):
-    from tests.test_refiner_budget import CYCLE, _cfg, _path, _seeded_walkers  # noqa: F401
+    from test_refiner_budget import CYCLE, _cfg, _path, _seeded_walkers  # noqa: F401
     from pathrefinement.refiner import PathRefiner
     path, mb = _path()
     res = PathRefiner(mb, _cfg(n_iterations=1)).refine(path)
@@ -144,7 +144,7 @@ def test_refinement_metadata_has_resolved_backend_and_truncated_count(tmp_path):
 
 def test_walkers_truncated_by_cap_are_dropped_and_counted(monkeypatch):
     import pathrefinement.refiner as rmod
-    from tests.test_refiner_budget import CYCLE, _cfg, _path
+    from test_refiner_budget import CYCLE, _cfg, _path
     path, mb = _path()
     traj = np.linspace(path[0], path[-1], 5)
     seq = iter([rmod._walker_result(traj, CYCLE, False, True),
@@ -158,7 +158,7 @@ def test_walkers_truncated_by_cap_are_dropped_and_counted(monkeypatch):
 
 def test_pool_is_terminated_on_exception(monkeypatch):
     import pathrefinement.refiner as rmod
-    from tests.test_refiner_budget import _cfg, _path
+    from test_refiner_budget import _cfg, _path
     events = []
 
     class Pool:
@@ -190,14 +190,14 @@ def test_pool_is_terminated_on_exception(monkeypatch):
 
 
 def _truncating_run(**cfg_kw):
-    from tests.test_refiner_budget import CYCLE, _cfg, _path
+    from test_refiner_budget import CYCLE, _cfg, _path
     import pathrefinement.refiner as rmod
     path, mb = _path()
     return CYCLE, rmod.PathRefiner(mb, _cfg(**cfg_kw)).refine(path)
 
 
 def test_walker_cap_truncation_is_not_a_budget_hit(capsys):
-    from tests.test_refiner_budget import CYCLE
+    from test_refiner_budget import CYCLE
     cyc, res = _truncating_run(max_walker_evals=2 * CYCLE, max_total_evals=10**9)
     assert not res.budget_hit
     assert res.n_walkers_truncated > 0
@@ -206,7 +206,7 @@ def test_walker_cap_truncation_is_not_a_budget_hit(capsys):
 
 
 def test_all_truncated_without_total_does_not_count_an_iteration(capsys):
-    from tests.test_refiner_budget import CYCLE
+    from test_refiner_budget import CYCLE
     cyc, res = _truncating_run(max_walker_evals=2 * CYCLE, n_iterations=3)
     assert not res.budget_hit
     assert res.n_iterations_run == 0
@@ -215,9 +215,20 @@ def test_all_truncated_without_total_does_not_count_an_iteration(capsys):
 
 
 def test_all_truncated_by_budget_share_is_a_budget_hit(capsys):
-    from tests.test_refiner_budget import CYCLE
+    from test_refiner_budget import CYCLE
     # Share per walker (2 cycles) is below what a walker needs to finish.
     cyc, res = _truncating_run(max_total_evals=6 * CYCLE)
     assert res.n_iterations_run == 0 and len(res.path_history) == 1
     assert res.n_walkers_truncated > 0 and res.budget_hit
     assert "budget share" in capsys.readouterr().out
+
+
+def test_unfundable_first_wave_does_not_count_an_iteration():
+    # Budget covers one cycle but not one per walker: no walker starts, no path is
+    # appended, and the iteration must not be counted.
+    from test_refiner_budget import CYCLE, _cfg, _path
+    from pathrefinement.refiner import PathRefiner
+    path, mb = _path()
+    res = PathRefiner(mb, _cfg(n_trajectories=3, max_total_evals=2 * CYCLE)).refine(path)
+    assert res.budget_hit
+    assert res.n_iterations_run == len(res.path_history) - 1

@@ -327,7 +327,7 @@ class PathRefiner:
             return out
 
         def make_args(trj_idx, cap):
-            if cap is not None and (cfg.max_walker_evals is None or cap < cfg.max_walker_evals):
+            if cap is not None and (cfg.max_walker_evals is None or cap <= cfg.max_walker_evals):
                 self._share_capped = True  # this walker's cap comes from the budget share
             if cfg.max_walker_evals is not None:
                 cap = cfg.max_walker_evals if cap is None else min(cap, cfg.max_walker_evals)
@@ -446,11 +446,12 @@ class PathRefiner:
             if self.budget_exhausted:
                 budget_hit = True
             if not traj_list:
+                # No usable iteration happened: don't count it, so that
+                # n_iterations_run == len(path_history) - 1 always holds.
+                n_run -= 1
                 if self.n_truncated > n_trunc_before:
-                    # Every walker was cut short by its cap: no usable iteration
-                    # happened, and each further one would be truncated identically,
-                    # so stop instead of repeating it.
-                    n_run -= 1
+                    # Every walker was cut short by its cap; each further iteration
+                    # would be truncated identically, so stop instead of repeating it.
                     if self._share_capped:
                         budget_hit = True  # the cap was the budget share
                         print("Warning: all walkers were truncated by their budget share; "
