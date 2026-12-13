@@ -171,7 +171,7 @@ class PathGennieMD:
         else:
             executor = SerialExecutor(device=self.device)
         self.executor = executor  # exposed so a downstream stage can reuse the pool
-        driver = PathGennieDriver(
+        driver = self.driver = PathGennieDriver(  # kept so callers can read driver.stopped_early
             engine, progress, convergence,
             executor=executor,
             sigma=self.sigma, seed=self.seed, verbosity=verbosity,

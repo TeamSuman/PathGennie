@@ -106,8 +106,8 @@ def test_periodic_flush_happens_during_the_run(tmp_path):
 
     runner = _runner(**output_options({"flush_freq": 3, "flush_interval_s": 0}, flush_fn=flush_fn))
     _run(runner, max_cycle=10, save_freq=2)
-    # cycles 0, 3, 6, 9
-    assert [m for _, m in seen] == [1, 4, 7, 10]
+    # after every 3 completed cycles: 3, 6, 9
+    assert [m for _, m in seen] == [3, 6, 9]
 
 
 def test_flushed_files_match_end_of_run_output(tmp_path):
@@ -346,12 +346,96 @@ def test_logger_closed_and_anchor_still_valid_when_a_cycle_fails(tmp_path):
     assert (tmp_path / "restart.xml").exists()
 
 
-def test_flush_interval_throttles_flushes():
+def test_flush_triggers_are_ored_not_anded():
+    # cycle trigger only (time trigger off): every 2 completed cycles
     seen = []
-    runner = _runner(**output_options({"flush_freq": 1, "flush_interval_s": 3600},
+    runner = _runner(**output_options({"flush_freq": 2, "flush_interval_s": 0},
                                       flush_fn=lambda f, m: seen.append(len(m))))
     _run(runner, max_cycle=6)
-    assert seen == []        # nothing due within the interval
+    assert seen == [2, 4, 6]
+
+    # a long interval does not suppress the cycle trigger
+    seen = []
+    runner = _runner(**output_options({"flush_freq": 2, "flush_interval_s": 3600},
+                                      flush_fn=lambda f, m: seen.append(len(m))))
+    _run(runner, max_cycle=6)
+    assert seen == [2, 4, 6]
+
+    # time trigger only (slow cycles / short runs): fires every cycle with a tiny interval
+    seen = []
+    runner = _runner(**output_options({"flush_freq": 0, "flush_interval_s": 1e-9},
+                                      flush_fn=lambda f, m: seen.append(len(m))))
+    _run(runner, max_cycle=4)
+    assert seen == [1, 2, 3, 4]
+
+    # both off: nothing periodic
+    seen = []
+    runner = _runner(**output_options({"flush_freq": 0, "flush_interval_s": 0},
+                                      flush_fn=lambda f, m: seen.append(len(m))))
+    _run(runner, max_cycle=4)
+    assert seen == []
+
+
+def test_periodic_flush_also_writes_restart_file(tmp_path):
+    runner = _runner(**output_options({"flush_freq": 2, "flush_interval_s": 0},
+                                      restart_path=tmp_path / "restart.xml",
+                                      flush_fn=lambda f, m: seen.append((tmp_path / "restart.xml").exists())))
+    seen = []
+    _run(runner, max_cycle=3)
+    assert seen == [True]    # restart written before the flush callback
+
+
+def test_stopped_early_writes_checkpoint_so_resume_does_not_repeat_cycles(tmp_path):
+    pytest.importorskip("h5py")
+    from pathgennie.core.storage import HDF5Storage
+    ck = str(tmp_path / "ck.h5")
+    stop = threading.Event()
+    calls = {"n": 0}
+
+    def conv(coords):
+        calls["n"] += 1
+        if calls["n"] == 4:
+            stop.set()
+        return False
+
+    runner = PathGennieMD(
+        simulation=_sim(), projection_fn=_proj, mode="escape", convergence_fn=conv, seed=3,
+        driver_options=output_options({"flush_freq": 0, "flush_interval_s": 0}, stop_event=stop),
+    )
+    _run(runner, max_cycle=50, save_freq=3, checkpoint_path=ck, checkpoint_freq=0)
+    assert runner.driver.stopped_early
+    loaded = HDF5Storage.load_checkpoint(ck)
+    assert loaded is not None and loaded["cycle"] == 3     # cycles 0..3 done -> resume at 4
+
+
+def test_stop_during_last_cycle_is_not_stopped_early():
+    stop = threading.Event()
+    calls = {"n": 0}
+
+    def conv(coords):
+        calls["n"] += 1
+        if calls["n"] == 3:
+            stop.set()      # signal lands during the final cycle (max_cycle=3)
+        return False
+
+    runner = PathGennieMD(
+        simulation=_sim(), projection_fn=_proj, mode="escape", convergence_fn=conv, seed=3,
+        driver_options=output_options({}, stop_event=stop),
+    )
+    _run(runner, max_cycle=3)
+    assert not runner.driver.stopped_early
+
+
+def test_stop_before_first_cycle_returns_empty_and_not_crash():
+    stop = threading.Event()
+    stop.set()
+    runner = PathGennieMD(
+        simulation=_sim(), projection_fn=_proj, mode="escape", convergence_fn=_never, seed=3,
+        driver_options=output_options({}, stop_event=stop),
+    )
+    traj, metrics = _run(runner, max_cycle=5)
+    assert len(traj) == 0 and len(metrics) == 0
+    assert runner.driver.stopped_early
 
 
 def test_flush_and_checkpoint_resume_frame_counts(tmp_path):

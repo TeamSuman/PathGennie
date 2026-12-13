@@ -46,9 +46,9 @@ Correctness fixes relative to the original backends:
   interrupted (it used to be skipped when ``cycle % save_freq != 0``) -- and the
   final anchor state is written to a restart file when the engine supports it
   (``engine.write_restart``);
-* frames and metrics are flushed to disk every ``flush_freq`` cycles (at most once per
-  ``flush_interval_s`` seconds) via ``flush_fn``, so a run killed at walltime leaves
-  its output behind; ``request_stop()`` ends a run cleanly at a cycle boundary;
+* frames and metrics are flushed to disk via ``flush_fn`` every ``flush_freq`` cycles
+  *or* every ``flush_interval_s`` seconds, whichever comes first (either may be 0 to
+  disable that trigger), so a run killed at walltime leaves its output behind; ``request_stop()`` ends a run cleanly at a cycle boundary;
 * trial handles are released each cycle so scratch usage stays bounded.
 """
 
@@ -107,8 +107,11 @@ def output_options(pg_cfg: dict, restart_path=None, flush_fn=None, stop_event=No
     ::
 
         save_at: freq        # freq (periodic frames + final frame) | end (final frame only)
-        flush_freq: 100      # cycles between on-disk flushes (default: checkpoint_freq, else 100; 0 = off)
-        flush_interval_s: 900  # ...but not more often than this many seconds (0 = every flush_freq cycles)
+        flush_freq: 100      # flush every N completed cycles (default 100; 0 = no cycle trigger)
+        flush_interval_s: 900  # ...or when this many seconds passed since the last flush (default 900; 0 = no time trigger)
+
+    A flush rewrites all frames (O(frames)); for very large trajectories raise both,
+    or set both to 0 to flush only on interruption / at the end.
     """
 
     save_at = pg_cfg.get("save_at") or "freq"
@@ -208,11 +211,12 @@ class PathGennieDriver:
         self.cycle_logger = cycle_logger
         # Output durability (PG-021/PG-022). ``save_at='end'`` keeps only the final
         # frame (no periodic ones); 'freq' keeps periodic frames plus the
-        # always-written final frame. ``flush_fn(frames, metrics)`` is called at
-        # cycle boundaries where ``cycle % flush_freq == 0`` (default: the
-        # checkpoint interval, else 100) *and* at least ``flush_interval_s`` seconds
-        # have passed since the last flush (each flush rewrites all frames, O(frames)),
-        # and when the run is interrupted. ``restart_path`` receives the final anchor
+        # always-written final frame. ``flush_fn(frames, metrics)`` (and the O(1)
+        # restart file) is called at cycle boundaries after every ``flush_freq``
+        # completed cycles (default 100; 0 = off) *or* once ``flush_interval_s``
+        # seconds (default 900; 0 = off) have passed since the last flush,
+        # whichever comes first, and when the run is interrupted. Each flush
+        # rewrites all frames (O(frames)). ``restart_path`` receives the final anchor
         # state (positions, velocities, box) via ``engine.write_restart`` when the
         # engine provides it.
         self.save_at = save_at
@@ -469,9 +473,7 @@ class PathGennieDriver:
                         accepted=not censored, censored=censored)
             return trials, chosen_idx, rows, info
 
-        eff_flush = self.flush_freq
-        if eff_flush is None:
-            eff_flush = ckpt_freq if ckpt_freq > 0 else 100
+        eff_flush = 100 if self.flush_freq is None else self.flush_freq
 
         def warn(what: str, exc: BaseException) -> None:
             print(f"Warning: {what} failed ({type(exc).__name__}: {exc})")
@@ -504,13 +506,28 @@ class PathGennieDriver:
 
             Order: restart file, last frame/seed (if not already saved), then (only
             when interrupted -- on the normal path the caller writes the outputs)
-            metrics + trajectory."""
+            metrics + trajectory. A run cut short by a stop request also writes a
+            checkpoint (when HDF5 storage is set) so a resume does not repeat cycles."""
             write_restart()
             if last_cycle_done is not None and last_saved_cycle != last_cycle_done:
                 try:
                     save_frame(anchor_coords, anchor, anchor_metric)
                 except Exception as exc:  # noqa: BLE001
                     warn("saving the final frame", exc)
+            if (self.stopped_early and storage is not None and last_cycle_done is not None
+                    and last_ckpt_cycle != last_cycle_done):
+                try:
+                    storage.save_checkpoint(
+                        cycle=last_cycle_done,
+                        rng_state=self.rng.bit_generator.state,
+                        anchor_coords=np.asarray(anchor_coords),
+                        anchor_box=getattr(anchor_coords, "box", None),
+                        anchor_cv=anchor_cv,
+                        anchor_metric=anchor_metric,
+                        metric_history=metric_history,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    warn("writing the final checkpoint", exc)
             if do_flush:
                 flush_outputs()
 
@@ -541,6 +558,7 @@ class PathGennieDriver:
         n_censored = 0
         last_cycle_done: Optional[int] = None
         last_flush_t = time.monotonic()
+        last_ckpt_cycle: Optional[int] = None
         try:
             for cycle in range(start_cycle, max_cycle):
                 if self._stop_event.is_set():
@@ -723,6 +741,7 @@ class PathGennieDriver:
                     print(f"Cycle {cycle}: metric={metric:.4f}{extra}, CV={cv}")
 
                 if ckpt_freq > 0 and cycle % ckpt_freq == 0 and storage is not None:
+                    last_ckpt_cycle = cycle
                     storage.save_checkpoint(
                         cycle=cycle,
                         rng_state=self.rng.bit_generator.state,
@@ -733,8 +752,12 @@ class PathGennieDriver:
                         metric_history=metric_history,
                     )
 
-                if (eff_flush > 0 and cycle % eff_flush == 0
-                        and time.monotonic() - last_flush_t >= self.flush_interval_s):
+                # Either trigger flushes: every flush_freq completed cycles, or once
+                # flush_interval_s has elapsed (slow cycles). One monotonic() call
+                # per cycle is the whole cost of the time check.
+                if ((eff_flush > 0 and (cycle + 1) % eff_flush == 0)
+                        or (self.flush_interval_s > 0
+                            and time.monotonic() - last_flush_t >= self.flush_interval_s)):
                     flush()
                     last_flush_t = time.monotonic()
 

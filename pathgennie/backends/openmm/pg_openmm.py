@@ -349,17 +349,22 @@ def _run(case_dir: Path, config_name: str, stop, stack) -> None:
         checkpoint_freq=pg_cfg.get("checkpoint_freq", 0),
         restart_state=restart_state_path,
     )
+    stop.stopped_early = runner.driver.stopped_early
     seed_handles = None
     if downstream:
         trajectory, metrics, seed_handles = result
     else:
         trajectory, metrics = result
-    if wrap_pbc:
-        trajectory = wrap_frames_pbc(trajectory, topology_info)
-    write_trajectory(trajectory_path, topology_info, trajectory, dt=trajectory_dt)
+    # A stop before the first cycle completed leaves no frames to write.
+    if len(trajectory) > 0:
+        if wrap_pbc:
+            trajectory = wrap_frames_pbc(trajectory, topology_info)
+        write_trajectory(trajectory_path, topology_info, trajectory, dt=trajectory_dt)
+    else:
+        print("No cycle completed: no trajectory written")
     write_metrics_csv(metrics_path, metrics)
 
-    if downstream and stop.received is not None:
+    if downstream and stop.cut_short:
         print("Stopped by signal: skipping the downstream stage")
     elif downstream:
         from pathgennie.sampling.runner import make_scalar_cv, run_downstream

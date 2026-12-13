@@ -35,9 +35,9 @@ log:          { ... }            # optional: streaming cycles.csv / trials.csv
 | `temperature` | float | 300 | MD temperature (K). |
 | `save_freq` | int | 10 | Save a frame every this many cycles. |
 | `save_at` | `freq` \| `end` | `freq` | `freq`: a frame every `save_freq` cycles. `end`: no periodic frames. In every case the **final** state (converged, `max_cycle` reached, stopped or interrupted) is always saved as the last frame, unless `save_subframes` already saved it. The per-cycle progress print (`verbosity`) does not depend on `save_at`. (`both` was never released and is rejected.) |
-| `flush_freq` | int | `checkpoint_freq`, else 100 | At cycles that are multiples of this, rewrite the restart file, `metrics.csv` and the trajectory on disk (atomically), subject to `flush_interval_s`; also done on Ctrl-C/error. `0` disables periodic flushing. Each flush rewrites **all** frames, so its cost grows as O(frames). The files of a completed run are identical to the end-of-run output. |
-| `flush_interval_s` | float | 900 | Wall-clock throttle: a due flush (`cycle % flush_freq == 0`) is skipped if the previous one was less than this many seconds ago. `0` flushes at every due cycle. |
-| `stop_signal` | str \| null | null | CLI only (`pg_openmm`, `pg_amber`, `pg_gmx`): name of a signal (`TERM`, `USR1`, ...) that makes the run finish the **current cycle**, write its final state (restart file, last frame, metrics, trajectory) and exit with status `128 + signum`. Null installs no handler. See below. |
+| `flush_freq` | int | 100 | Every this many completed cycles, rewrite the restart file, `metrics.csv` and the trajectory on disk (atomically); also done on Ctrl-C/error. `0` disables this cycle trigger. Independent of `checkpoint_freq`. The files of a completed run are identical to the end-of-run output. |
+| `flush_interval_s` | float | 900 | Also flush once this many seconds have passed since the last flush, so slow-cycle runs (e.g. walltime-limited jobs) still leave output behind. `0` disables this time trigger. A flush happens when **either** trigger fires. Trade-off: each flush rewrites **all** frames (O(frames)) and the restart file (O(1)); with very large trajectories raise `flush_freq` / `flush_interval_s`, or set both to `0` to write only on interruption and at the end. |
+| `stop_signal` | str \| null | null | CLI only (`pathgennie-openmm`, `pathgennie-amber`, `pathgennie-gromacs`, or `pathgennie openmm|amber|gromacs`): name of a signal (`TERM`, `USR1`, ...) that makes the run finish the **current cycle**, write its final state (restart file, last frame, metrics, trajectory) and exit with status `128 + signum` (only if the run was actually cut short, see below). Null installs no handler. |
 | `restart_from` | path | none | OpenMM: start from an XML State written by a previous run (positions, velocities, box); `initial` coordinates and `equilibration_steps` are then skipped. Chains runs without losing the final state. A checkpoint resume (`checkpoint_path`) takes precedence. It must not be the same file as this run's own `output.restart` (rejected). In `escape` mode, `distance_from_start` is measured from the restart state, not from the first run's start. |
 | `target_projection` | list[float] | — | Required when `mode: target`. |
 | `escape_metric` | `distance_from_start` \| `cv0` | `distance_from_start` | Escape scoring. Shared by all three backends since v1.4; previously OpenMM hardcoded `distance_from_start` while AMBER/GROMACS used `cv0`. |
@@ -74,14 +74,34 @@ The command-line tools install a handler only if `pathgennie.stop_signal` is set
 `null`, no handler). The handler just sets that flag; further signals while the run is
 finishing are ignored. If the signal already has a handler (or is ignored, or is
 handled outside Python) it is left alone and a warning is printed. After the final
-outputs are written the process exits with `128 + signum`; a downstream stage is skipped.
+outputs are written the process exits with `128 + signum` and a downstream stage is
+skipped, **but only if the run was actually cut short** (`driver.stopped_early`). A
+signal that arrives during the last cycle, or the cycle that converges, finds nothing
+left to stop: the run completes normally, the downstream stage runs and the exit status
+is 0. If the signal comes before the first cycle completes, no trajectory is written
+(there are no frames), `metrics.csv` has only its header, and the exit status
+is still `128 + signum`. When HDF5 storage (`checkpoint_path`) is set, a run cut short
+also writes a checkpoint at its last completed cycle, so a resume does not repeat
+cycles.
 
-With Slurm, have the scheduler signal the batch shell shortly before the limit, and
-forward it to the job (the grace window is yours to choose):
+Library use: the commands above are the only place a handler is installed, but
+`pathgennie.core.stopsignal.run_with_stop_signal` (used by the three commands
+above) raises `SystemExit(128 + signum)` after a signal stop, so a caller
+that sets `stop_signal` and calls the backend's `run()` from Python must be prepared to
+catch `SystemExit`. `PathGennieDriver.run()` itself never raises it; use `request_stop()`
+and check `driver.stopped_early`.
+
+With Slurm, `--signal=B:...` delivers the signal to the batch shell only (not to the
+job's other processes), so the script has to forward it to PathGennie. Do **not**
+signal the whole process group instead (e.g. plain `--signal=USR1@600` without `B:`,
+which signals every step, or `kill -TERM -- -$pgid`): the MD children that PathGennie
+launches (`gmx mdrun`, `pmemd`, ...) would receive the signal too and die mid-segment,
+failing the in-flight cycle instead of letting it finish. Forward to the PathGennie
+PID only (the grace window is yours to choose):
 
 ```bash
 #SBATCH --signal=B:USR1@600      # USR1 to the batch script 600 s before walltime
-pg_openmm --case . &              # stop_signal: USR1 in input.yaml
+pathgennie-openmm --case . &    # stop_signal: USR1 in input.yaml
 pid=$!; trap 'kill -USR1 $pid' USR1
 while kill -0 $pid 2>/dev/null; do wait $pid; done; wait $pid
 ```

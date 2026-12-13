@@ -8,6 +8,7 @@ from a signal, if the user asked for it with ``pathgennie.stop_signal``.
 
 from __future__ import annotations
 
+import os
 import signal
 import threading
 from contextlib import contextmanager
@@ -35,12 +36,24 @@ class StopSignal:
     def __init__(self) -> None:
         self.event = threading.Event()
         self.received: Optional[int] = None
+        # Set by the CLI from ``driver.stopped_early`` once the run has returned: True
+        # only if the run was actually cut short by the stop request.
+        self.stopped_early = False
+
+    @property
+    def cut_short(self) -> bool:
+        """A signal arrived *and* the run really ended early because of it.
+
+        A signal that lands during the last (or converging) cycle finds nothing left
+        to stop: the run completes normally, so the downstream stage still runs and
+        the exit status is 0."""
+        return self.received is not None and self.stopped_early
 
     def exit_if_signalled(self) -> None:
-        """Exit with the conventional ``128 + signum`` status if a signal stopped the run.
+        """Exit with the conventional ``128 + signum`` status if a signal cut the run short.
 
         Call after the run's outputs are written."""
-        if self.received is not None:
+        if self.cut_short:
             raise SystemExit(128 + self.received)
 
 
@@ -72,8 +85,13 @@ def stop_on_signal(name, state: StopSignal) -> Iterator[StopSignal]:
                 def _handler(signum, frame):
                     if state.received is None:
                         state.received = signum
-                        print(f"Signal {signum} received: finishing the current cycle, then "
-                              "writing the final state")
+                        # No print() here: it is not reentrant, and the handler can
+                        # interrupt a print already in progress. os.write is safe.
+                        try:
+                            os.write(2, (f"Signal {signum} received: finishing the current cycle, "
+                                         "then writing the final state\n").encode())
+                        except OSError:  # pragma: no cover - stderr closed
+                            pass
                     state.event.set()
 
                 try:
@@ -92,7 +110,8 @@ def stop_on_signal(name, state: StopSignal) -> Iterator[StopSignal]:
 
 def run_with_stop_signal(impl, *args):
     """Call ``impl(*args, stop=StopSignal, stack=ExitStack)`` and exit with
-    ``128 + signum`` afterwards if a stop signal ended the run.
+    ``128 + signum`` afterwards if a stop signal cut the run short (``impl`` sets
+    ``stop.stopped_early`` from ``driver.stopped_early``).
 
     ``impl`` enters ``stop_on_signal(pg_cfg.get("stop_signal"), stop)`` on ``stack``
     once its config is known, so the handler stays installed (a repeated signal is

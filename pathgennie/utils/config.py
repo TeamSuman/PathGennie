@@ -103,10 +103,10 @@ class PathGennieConfig(BaseModel):
         None, description="freq: periodic frames + the always-saved final frame; end: final frame only")
     flush_freq: Optional[int] = Field(
         None, ge=0,
-        description="Flush trajectory/metrics to disk every N cycles (default: checkpoint_freq, else 100; 0 = off)")
+        description="Flush restart file, trajectory and metrics to disk every N completed cycles (default 100; 0 = no cycle trigger). Each flush rewrites all frames: raise it for very large trajectories")
     flush_interval_s: Optional[float] = Field(
         None, ge=0,
-        description="Minimum wall-clock seconds between flushes (default 900; 0 = flush every flush_freq cycles)")
+        description="Also flush when this many seconds passed since the last flush (default 900; 0 = no time trigger). Either trigger flushes; both 0 = flush only on interruption/at the end")
     stop_signal: Optional[str] = Field(
         None, description="CLI only: signal name (e.g. TERM, USR1) that makes the run finish the current cycle, "
                           "write its final state and exit with 128+signum. Default null = no handler installed")

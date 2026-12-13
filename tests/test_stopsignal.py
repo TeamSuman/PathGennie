@@ -38,6 +38,8 @@ def test_handler_sets_flag_ignores_repeats_and_restores():
         os.kill(os.getpid(), signal.SIGUSR1)       # second signal: no exception, still one stop
         assert state.received == int(signal.SIGUSR1)
     assert signal.getsignal(signal.SIGUSR1) is signal.SIG_DFL
+    state.exit_if_signalled()                      # signal arrived but run not cut short: no exit
+    state.stopped_early = True
     with pytest.raises(SystemExit) as exc:
         state.exit_if_signalled()
     assert exc.value.code == 128 + int(signal.SIGUSR1)
@@ -86,6 +88,7 @@ def test_run_with_stop_signal_exits_with_conventional_status():
         os.kill(os.getpid(), signal.SIGUSR1)
         assert stop.event.is_set()
         os.kill(os.getpid(), signal.SIGUSR1)      # during "finalising": ignored
+        stop.stopped_early = True                 # what the CLI copies from the driver
         return "written"
 
     with pytest.raises(SystemExit) as exc:
@@ -107,3 +110,26 @@ def test_handler_not_installed_off_the_main_thread(capsys):
     t.start()
     t.join()
     assert out["h"] is signal.SIG_DFL
+
+
+def test_signal_that_did_not_cut_the_run_short_exits_zero():
+    def impl(stop, stack):
+        stack.enter_context(stop_on_signal("USR1", stop))
+        os.kill(os.getpid(), signal.SIGUSR1)      # lands in the last cycle
+        assert stop.received is not None and not stop.cut_short
+        return "completed"                        # stopped_early stays False
+
+    assert run_with_stop_signal(lambda stop, stack: impl(stop, stack)) == "completed"
+
+
+def test_handler_message_does_not_use_print(capfd, monkeypatch):
+    import builtins
+    def boom(*a, **k):
+        raise AssertionError("print called from signal handler")
+    state = StopSignal()
+    with stop_on_signal("USR1", state):
+        monkeypatch.setattr(builtins, "print", boom)
+        os.kill(os.getpid(), signal.SIGUSR1)
+        monkeypatch.undo()
+    assert state.received == int(signal.SIGUSR1)
+    assert "Signal" in capfd.readouterr().err
