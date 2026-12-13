@@ -24,10 +24,10 @@ from typing import Any, Mapping
 
 import numpy as np
 
-from pathgennie.backends.amber.utils import read_native_trajectory
+from pathgennie.backends.amber.utils import make_output_flusher, read_native_trajectory
 from pathgennie.core.box import FrameCoords, call_with_box
 from pathgennie.core.cyclelog import build_cycle_logger
-from pathgennie.core.driver import PathGennieDriver, scheme_options
+from pathgennie.core.driver import PathGennieDriver, output_options, scheme_options
 from pathgennie.core.parallel import ThreadDevicePool, resolve_cuda_visible_device
 from pathgennie.core.progress import DEFAULT_ESCAPE_METRIC, EscapeMetric, TargetMetric
 from pathgennie.core.strategy import resolve_profile
@@ -264,6 +264,21 @@ class CoreGromacsEngine:
             raise ValueError(f"GROMACS segment produced non-finite coordinates: {handle}")
         return coords
 
+    def write_restart(self, handle: str, path) -> None:
+        """Copy the handle's .gro (and its .cpt, if any) to ``path`` (+ ``.cpt``) atomically."""
+        import os
+
+        src = Path(handle)
+        dst = Path(path)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        pairs = [(src, dst)]
+        if src.with_suffix(".cpt").exists():
+            pairs.append((src.with_suffix(".cpt"), dst.with_suffix(".cpt")))
+        for a, b in pairs:
+            tmp = b.with_name(b.name + ".tmp")
+            tmp.write_bytes(a.read_bytes())
+            os.replace(tmp, b)
+
     def release(self, handle: str) -> None:
         gro = Path(handle)
         for sibling in gro.parent.glob(gro.with_suffix("").name + ".*"):
@@ -464,6 +479,18 @@ def run(case_dir: Path, config_name: str = "input.yaml") -> None:
                 f"Set 'overwrite: true' in pathgennie config to overwrite, or remove existing files."
             )
 
+    # Physical time between saved frames: each saved cycle spans tau1 + tau2
+    # integrator steps, and frames are kept every save_freq cycles.
+    # float() cast required: read_mdp() returns dict[str, str].
+    timestep_ps = float(mdp_controls.get("dt", 0.002))
+    save_freq = int(pg_cfg.get("save_freq", 10))
+    if pg_cfg.get("save_subframes", False):
+        trajectory_dt = pg_cfg.get("subframe_stride", 1) * timestep_ps
+    else:
+        trajectory_dt = save_freq * (pg_cfg["tau1_steps"] + pg_cfg["tau2_steps"]) * timestep_ps
+    restart_name = cfg.get("output", {}).get("restart", "restart.gro")
+    restart_path = output_dir / restart_name if restart_name else None
+
     driver = PathGennieDriver(
         engine, progress, convergence,
         executor=executor,
@@ -476,6 +503,11 @@ def run(case_dir: Path, config_name: str = "input.yaml") -> None:
         subframe_stride=pg_cfg.get("subframe_stride", 1),
         checkpoint_freq=pg_cfg.get("checkpoint_freq", 0),
         **scheme_options(pg_cfg),
+        **output_options(
+            pg_cfg, restart_path=restart_path,
+            flush_fn=make_output_flusher(trajectory_path, metrics_path, topology_info,
+                                         dt=trajectory_dt),
+        ),
         cycle_logger=build_cycle_logger(
             cfg, output_dir, lambda m, f: load_function(case_dir, m, f),
             append=is_resuming, enrich=lambda a: enrich_args(a, topology_info),
@@ -499,15 +531,6 @@ def run(case_dir: Path, config_name: str = "input.yaml") -> None:
         traj, metrics, seed_handles = result
     else:
         traj, metrics = result
-    # Physical time between saved frames: each saved cycle spans tau1 + tau2
-    # integrator steps, and frames are kept every save_freq cycles.
-    # float() cast required: read_mdp() returns dict[str, str].
-    timestep_ps = float(mdp_controls.get("dt", 0.002))
-    save_freq = int(pg_cfg.get("save_freq", 10))
-    if pg_cfg.get("save_subframes", False):
-        trajectory_dt = pg_cfg.get("subframe_stride", 1) * timestep_ps
-    else:
-        trajectory_dt = save_freq * (pg_cfg["tau1_steps"] + pg_cfg["tau2_steps"]) * timestep_ps
     write_trajectory(trajectory_path, topology_info, traj, dt=trajectory_dt)
     write_metrics_csv(metrics_path, metrics)
 

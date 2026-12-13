@@ -34,6 +34,9 @@ log:          { ... }            # optional: streaming cycles.csv / trials.csv
 | `sigma` | float | — | Selection temperature (small = greedy, large = random). |
 | `temperature` | float | 300 | MD temperature (K). |
 | `save_freq` | int | 10 | Save a frame every this many cycles. |
+| `save_at` | `freq` \| `both` \| `end` | `freq` | `freq`/`both`: a frame every `save_freq` cycles. `end`: no periodic frames. In every case the **final** state (converged, `max_cycle` reached, or interrupted) is always saved as the last frame. |
+| `flush_freq` | int | `checkpoint_freq`, else 100 | Rewrite the trajectory and `metrics.csv` on disk every this many cycles (atomically), and on SIGTERM/Ctrl-C/error, so a run killed at walltime keeps its output. `0` disables. The files of a completed run are identical to the end-of-run output. |
+| `restart_from` | path | none | OpenMM: start from an XML State written by a previous run (positions, velocities, box); `initial` coordinates and `equilibration_steps` are then skipped. Chains runs without losing the final state. A checkpoint resume (`checkpoint_path`) takes precedence. |
 | `target_projection` | list[float] | — | Required when `mode: target`. |
 | `escape_metric` | `distance_from_start` \| `cv0` | `distance_from_start` | Escape scoring. Shared by all three backends since v1.4; previously OpenMM hardcoded `distance_from_start` while AMBER/GROMACS used `cv0`. |
 | `reject_worse_tau2` | bool | false | Keep the sampler if the runner regresses. |
@@ -46,6 +49,18 @@ log:          { ... }            # optional: streaming cycles.csv / trials.csv
 | `tau1_workers` | int | — | Legacy alias for `workers_per_device`. |
 | **`scheme`** | `parallel` \| `serial` | `parallel` | Trial scheme, see below. |
 | **`serial`** | mapping | — | Options of the serial scheme, see below. |
+
+### Final state and restart file
+
+Every run writes its final anchor state to a restart file in the output directory
+(`output.restart`; set it empty/`false` to disable): `restart.xml` (OpenMM XML State
+with positions, velocities and box), `restart.rst7` (AMBER) or `restart.gro` plus
+`restart.cpt` when present (GROMACS). It is refreshed at every flush, so an
+interrupted run leaves a usable one. Start the next run from it with
+`pathgennie.restart_from` (OpenMM) or by pointing the AMBER/GROMACS initial
+structure at it. Note that each cycle's tau1 samplers draw fresh velocities by
+design, so the restarted state's velocities are preserved in the state itself but
+the first swarm re-randomises them.
 
 ### Trial scheme: `parallel` or `serial`
 

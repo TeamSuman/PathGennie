@@ -420,3 +420,42 @@ class OpenMMEngine:
         ctx.setPositions(positions)
         ctx.setVelocitiesToTemperature(self.temperature)
         return self._store(ctx.getState(getPositions=True, getVelocities=True))
+
+    # -- restart files (PG-022) ---------------------------------------------
+    def write_restart(self, handle: Handle, path) -> None:
+        """Write the stored State (positions, velocities, box) as an OpenMM XML file.
+
+        Atomic (temp file + rename) so a kill mid-write cannot corrupt an earlier
+        restart file. Round-trips exactly through :meth:`load_state`.
+        """
+        import os
+        from pathlib import Path
+
+        from openmm import XmlSerializer
+
+        assert isinstance(handle, int)
+        with self._lock:
+            state = self._cache[handle]
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(XmlSerializer.serialize(state), encoding="utf-8")
+        os.replace(tmp, path)
+
+    def load_state(self, path) -> int:
+        """Load an XML State written by :meth:`write_restart`; return a handle.
+
+        Positions, velocities and box are restored as written (no velocity
+        re-draw). Raises ``ValueError`` if the atom count does not match the System.
+        """
+        from pathlib import Path
+
+        from openmm import XmlSerializer
+
+        state = XmlSerializer.deserialize(Path(path).read_text(encoding="utf-8"))
+        n = self.sim.system.getNumParticles()
+        if state.getPositions().__len__() != n:
+            raise ValueError(
+                f"restart state {path} has {len(state.getPositions())} atoms, "
+                f"but the System has {n}")
+        return self._store(state)

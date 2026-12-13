@@ -42,8 +42,12 @@ Correctness fixes relative to the original backends:
 
 * a single master RNG (``seed``) drives both per-segment seeds and the selection
   draw, so a run is reproducible;
-* the final, converged frame is always saved (the OpenMM loop could skip it when
-  ``cycle % save_freq != 0``);
+* the final frame is always saved -- converged, ``max_cycle`` reached, or the run
+  interrupted (it used to be skipped when ``cycle % save_freq != 0``) -- and the
+  final anchor state is written to a restart file when the engine supports it
+  (``engine.write_restart``);
+* frames and metrics are flushed to disk every ``flush_freq`` cycles via ``flush_fn``,
+  so a run killed at walltime leaves its output behind;
 * trial handles are released each cycle so scratch usage stays bounded.
 """
 
@@ -60,7 +64,7 @@ from .parallel import ParallelExecutor, SerialExecutor
 from .progress import ProgressVariable
 from .selection import selection_probs
 
-__all__ = ["PathGennieDriver", "TrialResult", "scheme_options"]
+__all__ = ["PathGennieDriver", "TrialResult", "scheme_options", "output_options"]
 
 
 def scheme_options(pg_cfg: dict) -> dict:
@@ -91,6 +95,22 @@ def scheme_options(pg_cfg: dict) -> dict:
             on_max_try=ser.get("on_max_try", "best"),
             min_gain=float(ser.get("min_gain", 0.0)),
         )
+    return opts
+
+
+def output_options(pg_cfg: dict, restart_path=None, flush_fn=None) -> dict:
+    """Driver keyword arguments for output durability, from the ``pathgennie:`` block.
+
+    ::
+
+        save_at: freq        # freq | both (periodic frames + final frame) | end (final frame only)
+        flush_freq: 100      # cycles between on-disk flushes (default: checkpoint_freq, else 100; 0 = off)
+    """
+
+    save_at = pg_cfg.get("save_at") or "freq"
+    opts = {"save_at": save_at, "restart_path": restart_path, "flush_fn": flush_fn}
+    if pg_cfg.get("flush_freq") is not None:
+        opts["flush_freq"] = int(pg_cfg["flush_freq"])
     return opts
 
 
@@ -127,7 +147,13 @@ class PathGennieDriver:
         on_max_try: str = "best",
         min_gain: float = 0.0,
         cycle_logger=None,
+        save_at: str = "freq",
+        flush_freq: Optional[int] = None,
+        flush_fn: Optional[Callable[[np.ndarray, np.ndarray], None]] = None,
+        restart_path: Optional[str] = None,
     ):
+        if save_at not in ("freq", "both", "end"):
+            raise ValueError(f"save_at must be 'freq', 'both' or 'end', not {save_at!r}")
         if scheme not in ("parallel", "serial"):
             raise ValueError(f"scheme must be 'parallel' or 'serial', not {scheme!r}")
         if accept not in ("record", "anchor"):
@@ -157,6 +183,41 @@ class PathGennieDriver:
         self.on_max_try = on_max_try
         self.min_gain = float(min_gain)
         self.cycle_logger = cycle_logger
+        # Output durability (PG-021/PG-022). ``save_at='end'`` keeps only the final
+        # frame (no periodic ones); 'freq' and 'both' are the same: periodic frames
+        # plus the always-written final frame. ``flush_fn(frames, metrics)`` is
+        # called every ``flush_freq`` cycles (default: the checkpoint interval, else
+        # 100) and on interruption, so a run killed at walltime leaves its frames
+        # and metrics on disk. ``restart_path`` receives the final anchor state
+        # (positions, velocities, box) via ``engine.write_restart`` when the engine
+        # provides it.
+        self.save_at = save_at
+        self.flush_freq = None if flush_freq is None else max(0, int(flush_freq))
+        self.flush_fn = flush_fn
+        self.restart_path = None if restart_path is None else str(restart_path)
+
+    @staticmethod
+    def _install_sigterm_handler():
+        """Turn SIGTERM (scheduler walltime warning) into KeyboardInterrupt so the
+        run unwinds through its final-state writer. Main thread only; returns a
+        restore callable."""
+        import signal
+        import threading
+
+        if threading.current_thread() is not threading.main_thread():
+            return lambda: None
+        try:
+            previous = signal.getsignal(signal.SIGTERM)
+            if previous not in (signal.SIG_DFL, None):
+                return lambda: None  # someone else owns SIGTERM; leave it
+
+            def _handler(signum, frame):
+                raise KeyboardInterrupt("SIGTERM")
+
+            signal.signal(signal.SIGTERM, _handler)
+        except (ValueError, OSError):  # pragma: no cover - restricted environments
+            return lambda: None
+        return lambda: signal.signal(signal.SIGTERM, previous)
 
     def _seed(self) -> int:
         return int(self.rng.integers(1, 2_147_483_647))
@@ -392,197 +453,239 @@ class PathGennieDriver:
                         accepted=not censored, censored=censored)
             return trials, chosen_idx, rows, info
 
+        eff_flush = self.flush_freq
+        if eff_flush is None:
+            eff_flush = ckpt_freq if ckpt_freq > 0 else 100
+
+        def write_restart() -> None:
+            writer = getattr(self.engine, "write_restart", None)
+            if self.restart_path is None or writer is None:
+                return
+            writer(anchor, self.restart_path)
+
+        def flush() -> None:
+            if self.flush_fn is not None:
+                self.flush_fn(np.asarray(trajectory), np.asarray(metric_history))
+            write_restart()
+
+        def finalize(do_flush: bool) -> None:
+            """Always keep the final state: last frame (if not already saved) and restart file."""
+            if last_cycle_done is not None and last_saved_cycle != last_cycle_done:
+                save_frame(anchor_coords, anchor, anchor_metric)
+            if do_flush:
+                flush()
+            else:
+                write_restart()
+
         # The record is the highest committed metric so far (the serial scheme's
         # default acceptance threshold; also logged for the parallel scheme).
         record = max([anchor_metric] + [float(m) for m in metric_history])
         converged_at: Optional[int] = None
         n_quarantined = 0
         n_censored = 0
-        for cycle in range(start_cycle, max_cycle):
-            previous_anchor = anchor
+        last_cycle_done: Optional[int] = None
+        restore_sigterm = self._install_sigterm_handler()
+        try:
+            for cycle in range(start_cycle, max_cycle):
+                previous_anchor = anchor
 
-            if self.scheme == "parallel":
-                trials, chosen_idx, trial_rows, info = parallel_swarm()
-            else:
-                threshold = record if self.accept == "record" else anchor_metric
-                trials, chosen_idx, trial_rows, info = serial_swarm(threshold)
-                n_censored += int(info["censored"])
-            n_quarantined += info["n_failed"]
-            tau2_metric = np.nan
-
-            if chosen_idx is None:
-                # Serial scheme, max_try reached, on_max_try="stay": keep the anchor.
-                for trial in trials:
-                    self.engine.release(trial.handle)
-                chosen = None
-                new_anchor, coords, cv, metric = previous_anchor, anchor_coords, anchor_cv, anchor_metric
-                need_replay = False
-                tau2_device = None
-            else:
-                chosen = trials[chosen_idx]
-
-                # ---- runner (tau2) from the chosen sampler ----
-                tau2_device = getattr(chosen, "device", None)
-                if tau2_device is None:
-                    tau2_device = self.executor.devices[0]
-                tau2_seed = self._seed()
-                # The runner can fail for the same reasons a sampler can. Unlike a
-                # sampler it is not one of N, so there is nothing to select among --
-                # but the chosen sampler is itself a valid, already-scored state, so
-                # fall back to it. That is exactly the state reject_worse_tau2 keeps
-                # when the runner merely comes out worse.
-                tau2_handle = None
-                try:
-                    tau2_handle = self.engine.run_segment(
-                        chosen.handle, tau2, randomize_velocities=False,
-                        seed=tau2_seed, device=tau2_device,
-                    )
-                    tau2_coords = frame_coords(self.engine, tau2_handle)
-                    tau2_cv, tau2_metric = self._evaluate(tau2_coords, cycle=cycle)
-                    tau2_failed = False
-                except Exception as exc:  # noqa: BLE001 - one runner, not the run
-                    if tau2_handle is not None:
-                        try:
-                            self.engine.release(tau2_handle)
-                        except Exception:  # noqa: BLE001 - already failing
-                            pass
-                    tau2_handle = None
-                    tau2_failed = True
-                    n_quarantined += 1
-                    if self.verbosity:
-                        print(f"Cycle {cycle}: runner quarantined "
-                              f"({type(exc).__name__}: {exc}); keeping the chosen sampler")
-
-                # ---- candidate selection (optional rejection of a worse runner) ----
-                if tau2_failed:
-                    cand_handle, cand_coords, cand_cv, cand_metric = (
-                        chosen.handle, chosen.coords, chosen.cv, chosen.metric,
-                    )
-                elif self.reject_worse_tau2 and tau2_metric < chosen.metric:
-                    cand_handle, cand_coords, cand_cv, cand_metric = (
-                        chosen.handle, chosen.coords, chosen.cv, chosen.metric,
-                    )
-                    self.engine.release(tau2_handle)
+                if self.scheme == "parallel":
+                    trials, chosen_idx, trial_rows, info = parallel_swarm()
                 else:
-                    cand_handle, cand_coords, cand_cv, cand_metric = (
-                        tau2_handle, tau2_coords, tau2_cv, tau2_metric,
-                    )
+                    threshold = record if self.accept == "record" else anchor_metric
+                    trials, chosen_idx, trial_rows, info = serial_swarm(threshold)
+                    n_censored += int(info["censored"])
+                n_quarantined += info["n_failed"]
+                tau2_metric = np.nan
 
-                # ---- optional rejection vs the existing anchor ----
-                if self.reject_worse_anchor and cand_metric < anchor_metric:
-                    self.engine.release(cand_handle)
-                    new_anchor, coords, cv, metric = (
-                        previous_anchor, anchor_coords, anchor_cv, anchor_metric,
-                    )
-                else:
-                    new_anchor, coords, cv, metric = cand_handle, cand_coords, cand_cv, cand_metric
-
-                # ---- release everything we are not keeping ----
-                # Compare handles by value (==), not identity (is): handles may be
-                # plain ints (CPython caches only -5..256) or round-trip through a
-                # distributed executor, so `is` would leak or double-release.
-                for index, trial in enumerate(trials):
-                    if trial.handle != new_anchor and not (index == chosen_idx and cand_handle == chosen.handle):
+                if chosen_idx is None:
+                    # Serial scheme, max_try reached, on_max_try="stay": keep the anchor.
+                    for trial in trials:
                         self.engine.release(trial.handle)
+                    chosen = None
+                    new_anchor, coords, cv, metric = previous_anchor, anchor_coords, anchor_cv, anchor_metric
+                    need_replay = False
+                    tau2_device = None
+                else:
+                    chosen = trials[chosen_idx]
 
-                # When subframes are requested, replay the committed segment before
-                # releasing previous_anchor.  Capturing only every save_freq-th cycle
-                # creates a discontinuous trajectory because the intervening committed
-                # segments are skipped.
-                need_replay = self.save_subframes and new_anchor != previous_anchor
-                if not need_replay:
-                    if new_anchor != previous_anchor and previous_anchor != initial_handle:
-                        self.engine.release(previous_anchor)
-
-            if self.cycle_logger is not None:
-                self.cycle_logger.log_trials(cycle, trial_rows)
-                self.cycle_logger.log_cycle(dict(
-                    cycle=cycle, scheme=self.scheme, n_trials=info["n_trials"], n_failed=info["n_failed"],
-                    threshold=info["threshold"], anchor_metric=anchor_metric, record=record,
-                    n_above_anchor=sum(1 for r in trial_rows if r.get("above_anchor")),
-                    n_above_record=sum(1 for r in trial_rows if r.get("above_record")),
-                    chosen_trial=None if chosen is None else chosen.index,
-                    chosen_metric=None if chosen is None else chosen.metric,
-                    chosen_prob=info["chosen_prob"], tau2_metric=tau2_metric, committed_metric=metric,
-                    accepted=info["accepted"], censored=info["censored"],
-                ), coords=coords)
-
-            anchor, anchor_coords, anchor_cv, anchor_metric = new_anchor, coords, cv, metric
-            metric_history.append(metric)
-            record = max(record, metric)
-
-            # Let adaptive progress variables (e.g. SPIB) buffer the path and
-            # retrain on the fly. Done once per cycle on the committed anchor so
-            # the CV is stable within a cycle's project/metric calls.
-            observe = getattr(self.progress, "observe", None)
-            if observe is not None:
-                observe(coords, cycle)
-
-            if need_replay:
-                replay_handle = self.engine.clone_anchor(previous_anchor)
-                tau1_replay_handle = None
-                tau2_replay_handle = None
-                try:
-                    tau1_result = self.engine.run_segment(
-                        replay_handle, tau1, randomize_velocities=True,
-                        seed=cycle_seeds[chosen.index], device=tau2_device,
-                        save_subframes=True, subframe_stride=self.subframe_stride,
-                    )
-                    tau1_replay_handle, tau1_subframes = tau1_result
-
-                    subframe_blocks = [tau1_subframes]
-                    if new_anchor == tau2_handle:
-                        tau2_result = self.engine.run_segment(
-                            tau1_replay_handle, tau2, randomize_velocities=False,
+                    # ---- runner (tau2) from the chosen sampler ----
+                    tau2_device = getattr(chosen, "device", None)
+                    if tau2_device is None:
+                        tau2_device = self.executor.devices[0]
+                    tau2_seed = self._seed()
+                    # The runner can fail for the same reasons a sampler can. Unlike a
+                    # sampler it is not one of N, so there is nothing to select among --
+                    # but the chosen sampler is itself a valid, already-scored state, so
+                    # fall back to it. That is exactly the state reject_worse_tau2 keeps
+                    # when the runner merely comes out worse.
+                    tau2_handle = None
+                    try:
+                        tau2_handle = self.engine.run_segment(
+                            chosen.handle, tau2, randomize_velocities=False,
                             seed=tau2_seed, device=tau2_device,
+                        )
+                        tau2_coords = frame_coords(self.engine, tau2_handle)
+                        tau2_cv, tau2_metric = self._evaluate(tau2_coords, cycle=cycle)
+                        tau2_failed = False
+                    except Exception as exc:  # noqa: BLE001 - one runner, not the run
+                        if tau2_handle is not None:
+                            try:
+                                self.engine.release(tau2_handle)
+                            except Exception:  # noqa: BLE001 - already failing
+                                pass
+                        tau2_handle = None
+                        tau2_failed = True
+                        n_quarantined += 1
+                        if self.verbosity:
+                            print(f"Cycle {cycle}: runner quarantined "
+                                  f"({type(exc).__name__}: {exc}); keeping the chosen sampler")
+
+                    # ---- candidate selection (optional rejection of a worse runner) ----
+                    if tau2_failed:
+                        cand_handle, cand_coords, cand_cv, cand_metric = (
+                            chosen.handle, chosen.coords, chosen.cv, chosen.metric,
+                        )
+                    elif self.reject_worse_tau2 and tau2_metric < chosen.metric:
+                        cand_handle, cand_coords, cand_cv, cand_metric = (
+                            chosen.handle, chosen.coords, chosen.cv, chosen.metric,
+                        )
+                        self.engine.release(tau2_handle)
+                    else:
+                        cand_handle, cand_coords, cand_cv, cand_metric = (
+                            tau2_handle, tau2_coords, tau2_cv, tau2_metric,
+                        )
+
+                    # ---- optional rejection vs the existing anchor ----
+                    if self.reject_worse_anchor and cand_metric < anchor_metric:
+                        self.engine.release(cand_handle)
+                        new_anchor, coords, cv, metric = (
+                            previous_anchor, anchor_coords, anchor_cv, anchor_metric,
+                        )
+                    else:
+                        new_anchor, coords, cv, metric = cand_handle, cand_coords, cand_cv, cand_metric
+
+                    # ---- release everything we are not keeping ----
+                    # Compare handles by value (==), not identity (is): handles may be
+                    # plain ints (CPython caches only -5..256) or round-trip through a
+                    # distributed executor, so `is` would leak or double-release.
+                    for index, trial in enumerate(trials):
+                        if trial.handle != new_anchor and not (index == chosen_idx and cand_handle == chosen.handle):
+                            self.engine.release(trial.handle)
+
+                    # When subframes are requested, replay the committed segment before
+                    # releasing previous_anchor.  Capturing only every save_freq-th cycle
+                    # creates a discontinuous trajectory because the intervening committed
+                    # segments are skipped.
+                    need_replay = self.save_subframes and self.save_at != "end" and new_anchor != previous_anchor
+                    if not need_replay:
+                        if new_anchor != previous_anchor and previous_anchor != initial_handle:
+                            self.engine.release(previous_anchor)
+
+                if self.cycle_logger is not None:
+                    self.cycle_logger.log_trials(cycle, trial_rows)
+                    self.cycle_logger.log_cycle(dict(
+                        cycle=cycle, scheme=self.scheme, n_trials=info["n_trials"], n_failed=info["n_failed"],
+                        threshold=info["threshold"], anchor_metric=anchor_metric, record=record,
+                        n_above_anchor=sum(1 for r in trial_rows if r.get("above_anchor")),
+                        n_above_record=sum(1 for r in trial_rows if r.get("above_record")),
+                        chosen_trial=None if chosen is None else chosen.index,
+                        chosen_metric=None if chosen is None else chosen.metric,
+                        chosen_prob=info["chosen_prob"], tau2_metric=tau2_metric, committed_metric=metric,
+                        accepted=info["accepted"], censored=info["censored"],
+                    ), coords=coords)
+
+                anchor, anchor_coords, anchor_cv, anchor_metric = new_anchor, coords, cv, metric
+                metric_history.append(metric)
+                record = max(record, metric)
+                last_cycle_done = cycle
+
+                # Let adaptive progress variables (e.g. SPIB) buffer the path and
+                # retrain on the fly. Done once per cycle on the committed anchor so
+                # the CV is stable within a cycle's project/metric calls.
+                observe = getattr(self.progress, "observe", None)
+                if observe is not None:
+                    observe(coords, cycle)
+
+                if need_replay:
+                    replay_handle = self.engine.clone_anchor(previous_anchor)
+                    tau1_replay_handle = None
+                    tau2_replay_handle = None
+                    try:
+                        tau1_result = self.engine.run_segment(
+                            replay_handle, tau1, randomize_velocities=True,
+                            seed=cycle_seeds[chosen.index], device=tau2_device,
                             save_subframes=True, subframe_stride=self.subframe_stride,
                         )
-                        tau2_replay_handle, tau2_subframes = tau2_result
-                        subframe_blocks.append(tau2_subframes)
+                        tau1_replay_handle, tau1_subframes = tau1_result
 
-                    nonempty_blocks = [block for block in subframe_blocks if len(block) > 0]
-                    if nonempty_blocks:
-                        save_subframe_block(np.concatenate(nonempty_blocks, axis=0), metric)
+                        subframe_blocks = [tau1_subframes]
+                        if new_anchor == tau2_handle:
+                            tau2_result = self.engine.run_segment(
+                                tau1_replay_handle, tau2, randomize_velocities=False,
+                                seed=tau2_seed, device=tau2_device,
+                                save_subframes=True, subframe_stride=self.subframe_stride,
+                            )
+                            tau2_replay_handle, tau2_subframes = tau2_result
+                            subframe_blocks.append(tau2_subframes)
 
-                finally:
-                    if tau2_replay_handle is not None:
-                        self.engine.release(tau2_replay_handle)
-                    if tau1_replay_handle is not None:
-                        self.engine.release(tau1_replay_handle)
-                    self.engine.release(replay_handle)
-                    if new_anchor != previous_anchor and previous_anchor != initial_handle:
-                        self.engine.release(previous_anchor)
-                last_saved_cycle = cycle
+                        nonempty_blocks = [block for block in subframe_blocks if len(block) > 0]
+                        if nonempty_blocks:
+                            save_subframe_block(np.concatenate(nonempty_blocks, axis=0), metric)
 
-            if cycle % save_freq == 0:
-                if not self.save_subframes:
-                    save_frame(coords, anchor, metric)
+                    finally:
+                        if tau2_replay_handle is not None:
+                            self.engine.release(tau2_replay_handle)
+                        if tau1_replay_handle is not None:
+                            self.engine.release(tau1_replay_handle)
+                        self.engine.release(replay_handle)
+                        if new_anchor != previous_anchor and previous_anchor != initial_handle:
+                            self.engine.release(previous_anchor)
                     last_saved_cycle = cycle
-                if self.verbosity:
-                    extra = ""
-                    if self.scheme == "serial":
-                        extra = (f", probes={info['n_trials']}" + (" (censored)" if info["censored"] else "")
-                                 + f", record={record:.4f}")
-                    print(f"Cycle {cycle}: metric={metric:.4f}{extra}, CV={cv}")
 
-            if ckpt_freq > 0 and cycle % ckpt_freq == 0 and storage is not None:
-                storage.save_checkpoint(
-                    cycle=cycle,
-                    rng_state=self.rng.bit_generator.state,
-                    anchor_coords=np.asarray(anchor_coords),
-                    anchor_box=getattr(anchor_coords, "box", None),
-                    anchor_cv=anchor_cv,
-                    anchor_metric=anchor_metric,
-                    metric_history=metric_history,
-                )
+                if cycle % save_freq == 0 and self.save_at != "end":
+                    if not self.save_subframes:
+                        save_frame(coords, anchor, metric)
+                        last_saved_cycle = cycle
+                    if self.verbosity:
+                        extra = ""
+                        if self.scheme == "serial":
+                            extra = (f", probes={info['n_trials']}" + (" (censored)" if info["censored"] else "")
+                                     + f", record={record:.4f}")
+                        print(f"Cycle {cycle}: metric={metric:.4f}{extra}, CV={cv}")
 
-            if call_with_box(self.convergence_fn, coords):
-                converged_at = cycle
-                if last_saved_cycle != cycle:  # always keep the converged frame
-                    save_frame(coords, anchor, metric)
-                if self.verbosity:
-                    print(f"Converged at cycle {cycle}")
-                break
+                if ckpt_freq > 0 and cycle % ckpt_freq == 0 and storage is not None:
+                    storage.save_checkpoint(
+                        cycle=cycle,
+                        rng_state=self.rng.bit_generator.state,
+                        anchor_coords=np.asarray(anchor_coords),
+                        anchor_box=getattr(anchor_coords, "box", None),
+                        anchor_cv=anchor_cv,
+                        anchor_metric=anchor_metric,
+                        metric_history=metric_history,
+                    )
+
+                if eff_flush > 0 and cycle % eff_flush == 0:
+                    flush()
+
+                if call_with_box(self.convergence_fn, coords):
+                    converged_at = cycle
+                    # the converged frame is kept by finalize() (always saves the last state)
+                    if self.verbosity:
+                        print(f"Converged at cycle {cycle}")
+                    break
+        except BaseException:
+            # Interrupted (walltime SIGTERM, Ctrl-C, or an engine failure): the
+            # anchor is only advanced at the end of a cycle, so it is a complete,
+            # consistent state. Persist what exists before propagating.
+            try:
+                finalize(do_flush=True)
+            except Exception as exc:  # noqa: BLE001 - never mask the original error
+                print(f"Warning: could not write final state after interruption: {exc}")
+            raise
+        finally:
+            restore_sigterm()
+        finalize(do_flush=False)
 
         if n_quarantined:
             # Always reported, not gated on verbosity: silently dropping trials

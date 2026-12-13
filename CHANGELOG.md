@@ -6,7 +6,21 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+- **Output is no longer written only at the end** (PG-021). The shared driver calls a
+  backend flush hook every `pathgennie.flush_freq` cycles (default: `checkpoint_freq`,
+  else 100) and on interruption (SIGTERM is turned into a clean unwind in the main
+  thread), rewriting the trajectory and `metrics.csv` atomically for the OpenMM, AMBER
+  and GROMACS backends. A run killed at walltime now leaves its frames and metrics.
+- **The final state is no longer lost** (PG-022). The last structure is always saved
+  as a frame (previously skipped when `max_cycle` was not a multiple of `save_freq`),
+  and a restart file (`restart.xml` / `restart.rst7` / `restart.gro`, see
+  `output.restart`) records the final anchor with velocities and box.
+
 ### Added
+- `pathgennie.restart_from` (OpenMM): start a run from a previous run's XML restart
+  State, preserving positions, velocities and box. `pathgennie.save_at: end` keeps
+  only the final frame; `flush_freq` controls flushing.
 - **Optional cost controls for `PathRefiner.refine`** (PG-001), all off by default:
   `max_total_evals` (stop cleanly, return the best path so far, `budget_hit=True`),
   `max_walker_evals` (per-walker cap) and `stall_steps`/`stall_tol` (drop walkers

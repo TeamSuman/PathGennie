@@ -29,7 +29,7 @@ from openmm import LangevinMiddleIntegrator, Platform, unit
 from openmm.app import PME, AmberInpcrdFile, AmberPrmtopFile, HBonds, Simulation
 
 from pathgennie.core.cyclelog import build_cycle_logger
-from pathgennie.core.driver import scheme_options
+from pathgennie.core.driver import output_options, scheme_options
 from pathgennie.core.box import FrameCoords, call_with_box
 from pathgennie.backends.amber.utils import (
     enrich_args,
@@ -38,6 +38,7 @@ from pathgennie.backends.amber.utils import (
     read_rst7_box,
     read_rst7_coords,
     resolve_case_path,
+    make_output_flusher,
     wrap_frames_pbc,
     write_metrics_csv,
     write_trajectory,
@@ -225,7 +226,15 @@ def run(case_dir: Path, config_name: str = "input.yaml") -> None:
             plumed_file=md_cfg.get("plumed_file", None),
         )
 
+    restart_from = pg_cfg.get("restart_from")
+    restart_state_path = resolve_case_path(case_dir, restart_from) if restart_from else None
+    if restart_state_path is not None and not restart_state_path.exists():
+        raise FileNotFoundError(f"pathgennie.restart_from not found: {restart_state_path}")
+
     equilibration_steps = int(md_cfg.get("equilibration_steps", 0))
+    if restart_state_path is not None and equilibration_steps > 0:
+        print("restart_from is set: skipping equilibration (the restart state is used as-is)")
+        equilibration_steps = 0
     if equilibration_steps > 0:
         print(f"Running {equilibration_steps} equilibration steps...")
         from openmm.app import StateDataReporter
@@ -274,6 +283,17 @@ def run(case_dir: Path, config_name: str = "input.yaml") -> None:
                 f"Set 'overwrite: true' in pathgennie config to overwrite, or remove existing files."
             )
 
+    # Physical time between saved frames: each saved cycle spans tau1 + tau2
+    # integrator steps, and frames are kept every save_freq cycles.
+    save_freq = int(pg_cfg.get("save_freq", 1))
+    if pg_cfg.get("save_subframes", False):
+        trajectory_dt = pg_cfg.get("subframe_stride", 1) * timestep_ps
+    else:
+        trajectory_dt = save_freq * (pg_cfg["tau1_steps"] + pg_cfg["tau2_steps"]) * timestep_ps
+    wrap_pbc = bool(cfg.get("output", {}).get("wrap_pbc", False))
+    restart_name = cfg.get("output", {}).get("restart", "restart.xml")
+    restart_path = output_dir / restart_name if restart_name else None
+
     runner = PathGennieMD(
         simulation=simulation,
         projection_fn=proj_fn,
@@ -298,6 +318,11 @@ def run(case_dir: Path, config_name: str = "input.yaml") -> None:
         reproducible_md=pg_cfg.get("reproducible_md"),
         driver_options=dict(
             **scheme_options(pg_cfg),
+            **output_options(
+                pg_cfg, restart_path=restart_path,
+                flush_fn=make_output_flusher(trajectory_path, metrics_path, topology_info,
+                                             dt=trajectory_dt, wrap_pbc=wrap_pbc),
+            ),
             cycle_logger=build_cycle_logger(
                 cfg, output_dir, lambda m, f: load_function(case_dir, m, f),
                 append=is_resuming, enrich=lambda a: enrich_args(a, topology_info),
@@ -316,21 +341,15 @@ def run(case_dir: Path, config_name: str = "input.yaml") -> None:
         collect_seeds=bool(downstream),
         checkpoint_path=checkpoint_path,
         checkpoint_freq=pg_cfg.get("checkpoint_freq", 0),
+        restart_state=restart_state_path,
     )
     seed_handles = None
     if downstream:
         trajectory, metrics, seed_handles = result
     else:
         trajectory, metrics = result
-    if cfg.get("output", {}).get("wrap_pbc", False):
+    if wrap_pbc:
         trajectory = wrap_frames_pbc(trajectory, topology_info)
-    # Physical time between saved frames: each saved cycle spans tau1 + tau2
-    # integrator steps, and frames are kept every save_freq cycles.
-    save_freq = int(pg_cfg.get("save_freq", 1))
-    if pg_cfg.get("save_subframes", False):
-        trajectory_dt = pg_cfg.get("subframe_stride", 1) * timestep_ps
-    else:
-        trajectory_dt = save_freq * (pg_cfg["tau1_steps"] + pg_cfg["tau2_steps"]) * timestep_ps
     write_trajectory(trajectory_path, topology_info, trajectory, dt=trajectory_dt)
     write_metrics_csv(metrics_path, metrics)
 

@@ -118,6 +118,7 @@ class PathGennieMD:
         collect_seeds: bool = False,
         checkpoint_path: Optional[str] = None,
         checkpoint_freq: Optional[int] = None,
+        restart_state=None,
     ):
         # GPU saturation: a pool of concurrent Contexts per device, sized from
         # workers_per_device (an int, or "auto" -> cores capped by free GPU memory).
@@ -132,7 +133,12 @@ class PathGennieMD:
             seed=self.seed,
         )
         self.engine = engine  # exposed so a downstream stage can reuse it
-        initial_handle = engine.create_state(initial_pos)
+        if restart_state is not None:
+            # Chained run: positions, velocities and box exactly as the previous
+            # run's restart file recorded them (initial_pos is ignored).
+            initial_handle = engine.load_state(restart_state)
+        else:
+            initial_handle = engine.create_state(initial_pos)
         start_cv = np.asarray(call_with_box(self.proj_fn, frame_coords(engine, initial_handle), **self.proj_args))
 
         if self.mode == "escape":
