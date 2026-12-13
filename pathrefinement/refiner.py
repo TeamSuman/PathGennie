@@ -40,6 +40,23 @@ class PathRefinementConfig:
     # --- Parallel walker settings ---
     n_workers: int = 1   # Number of parallel worker processes (1 = serial)
     worker_device: int = 0  # GPU DeviceIndex for each worker simulation
+    # --- Optional cost controls (all off by default: behaviour is unchanged) ---
+    # "Evaluations" are MD steps = force evaluations, as counted by the engine.
+    # max_total_evals: stop cleanly once this many are spent (across all walkers and
+    #   iterations) and return the best path so far with ``budget_hit=True``. Walkers
+    #   are given at most the remaining budget, so the cap is not overshot.
+    # max_walker_evals: cap on one walker; it stops (keeping its partial trajectory)
+    #   before a PathGennie cycle that would exceed it.
+    # stall_steps: drop a walker whose progress s (position along the current path,
+    #   0 -> 1) has not improved by more than ``stall_tol`` for this many MD steps;
+    #   its trajectory is discarded. Checked once per PathGennie cycle.
+    # The caps are enforced exactly for the built-in OpenMM walker; an injected
+    # ``sampler`` is charged what it reports (return ``(traj, n_evals)``) or else an
+    # estimate of len(traj) cycles, and can only be stopped between walkers.
+    max_total_evals: Optional[int] = None
+    max_walker_evals: Optional[int] = None
+    stall_steps: Optional[int] = None
+    stall_tol: float = 1e-3
 
 
 @dataclass
@@ -51,6 +68,9 @@ class RefinementResult:
     n_iterations_run: int
     metadata: Dict[str, Any]
     timing: Optional[Dict[str, float]] = None  # Per-iteration wall-clock seconds
+    n_evals: int = 0            # force evaluations (MD steps) actually used by walkers
+    budget_hit: bool = False    # True if refinement stopped on max_total_evals
+    n_walkers_stalled: int = 0  # walkers dropped by stall detection
 
     def save(self, directory: str):
         os.makedirs(directory, exist_ok=True)
@@ -76,6 +96,11 @@ class RefinementResult:
 # ---------------------------------------------------------------------------
 
 def _run_single_trajectory(args):
+    """Run one walker; return its trajectory (or ``None``). See :func:`_run_walker`."""
+    return _run_walker(args)[0]
+
+
+def _run_walker(args):
     """
     Worker function that runs a single PathGennie trajectory in an isolated
     process. Creates its own OpenMM Simulation from scratch so there is zero
@@ -83,13 +108,19 @@ def _run_single_trajectory(args):
 
     Args:
         args: tuple of
-            (potential, config, path_cv, start_pt, worker_seed, feature_fn)
+            (potential, config, path_cv, start_pt, worker_seed, feature_fn
+             [, eval_cap])
 
     Returns:
-        np.ndarray of shape (T, D) — trajectory in feature space, or None if
-        the trajectory was empty.
+        ``(traj, n_evals, stalled)``: ``traj`` is an (T, D) feature-space
+        trajectory or None (empty, stalled or never started); ``n_evals`` the MD
+        steps (force evaluations) used.
     """
-    potential, config, path_cv, start_pt, worker_seed, feature_fn = args
+    potential, config, path_cv, start_pt, worker_seed, feature_fn = args[:6]
+    eval_cap = args[6] if len(args) > 6 else config.max_walker_evals
+    cycle_cost = config.pathgennie_max_trial * config.pathgennie_tau1 + config.pathgennie_tau2
+    if eval_cap is not None and eval_cap < cycle_cost:
+        return None, 0, False  # not even one full cycle fits
 
     # Create a brand-new independent Simulation inside this worker process.
     # This is the key: each process gets its own system + integrator + context.
@@ -106,10 +137,22 @@ def _run_single_trajectory(args):
         s, z = path_cv.compute(np.atleast_2d(features))
         return np.array([s])
 
+    guard = {"best_s": -np.inf, "best_at": 0, "stalled": False}
+
     def _converge_fn(coords, path_cv, target):
         features = feature_fn(coords)
         s, z = path_cv.compute(np.atleast_2d(features))
-        return float(s) >= float(target[0]) - config.pathgennie_tol_target
+        if float(s) >= float(target[0]) - config.pathgennie_tol_target:
+            return True
+        # Optional cost controls; called once per committed cycle.
+        used = pathgennie.engine.steps_run
+        if float(s) > guard["best_s"] + config.stall_tol:
+            guard["best_s"], guard["best_at"] = float(s), used
+        elif config.stall_steps is not None and used - guard["best_at"] >= config.stall_steps:
+            guard["stalled"] = True
+            return True
+        # Stop before a cycle that could exceed the cap.
+        return eval_cap is not None and used + cycle_cost > eval_cap
 
     # Imported here rather than at module scope: refinement itself is
     # engine-agnostic, and only this default OpenMM sampler needs OpenMM.
@@ -138,12 +181,15 @@ def _run_single_trajectory(args):
         verbosity=0,  # suppress per-worker output
     )
 
+    n_evals = int(pathgennie.engine.steps_run)
+    if guard["stalled"]:
+        return None, n_evals, True  # no progress: drop the walker
     if len(traj) == 0:
-        return None
+        return None, n_evals, False
 
     # Convert Angstrom trajectory frames → 2D feature space
     traj_features = np.array([feature_fn(pt) for pt in traj])
-    return traj_features
+    return traj_features, n_evals, False
 
 
 # ---------------------------------------------------------------------------
@@ -185,6 +231,9 @@ class PathRefiner:
         self.potential = potential
         self.config = config
         self.sampler = sampler
+        self.n_evals = 0             # force evaluations (MD steps) used by walkers so far
+        self.n_stalled = 0           # walkers dropped by stall detection
+        self.budget_exhausted = False
         # Parent keeps one simulation for quick CV evaluation -- only meaningful
         # for the built-in OpenMM path, so skip it when a sampler is injected.
         self.simulation = (
@@ -209,41 +258,86 @@ class PathRefiner:
         s, z = path_cv.compute(np.atleast_2d(features))
         return float(s) >= float(target[0]) - self.config.pathgennie_tol_target
 
-    def _collect_trajectories(self, path_cv: PathCV, start_pt: np.ndarray, it_seed: int) -> List[np.ndarray]:
-        """Run n_trajectories walkers, either serially or in parallel."""
-        n = self.config.n_trajectories
-        n_workers = min(self.config.n_workers, n)  # never spawn more than needed
+    def _collect_trajectories(self, path_cv: PathCV, start_pt: np.ndarray, it_seed: int,
+                              budget: Optional[int] = None) -> List[np.ndarray]:
+        """Run n_trajectories walkers, either serially or in parallel.
+
+        ``budget`` (evaluations left) limits what the walkers may spend; walkers
+        that would not fit are skipped. Spending is added to ``self.n_evals`` and
+        stalled walkers to ``self.n_stalled``; ``self.budget_exhausted`` is set when
+        walkers were skipped or capped because of the budget.
+        """
+        cfg = self.config
+        n = cfg.n_trajectories
+        n_workers = min(cfg.n_workers, n)  # never spawn more than needed
+        cycle_cost = cfg.pathgennie_max_trial * cfg.pathgennie_tau1 + cfg.pathgennie_tau2
+        left = [budget]  # mutable: evaluations still available
+
+        def remaining():
+            return None if left[0] is None else max(0, left[0])
+
+        out: List[np.ndarray] = []
 
         if self.sampler is not None:
             # Injected engine: call it directly. Engines such as AMBER already
             # parallelise their own swarm internally and are not picklable across
-            # a spawned Pool, so walkers are collected serially here.
-            raw = [self.sampler(path_cv, start_pt, it_seed + i) for i in range(n)]
-            return [r for r in raw if r is not None and len(r) > 0]
+            # a spawned Pool, so walkers are collected serially here. Charged what the
+            # sampler reports via ``(traj, n_evals)``, else len(traj) cycles.
+            for i in range(n):
+                if left[0] is not None and left[0] <= 0:
+                    self.budget_exhausted = True
+                    break
+                r = self.sampler(path_cv, start_pt, it_seed + i)
+                if isinstance(r, tuple):
+                    r, used = r[0], int(r[1])
+                else:
+                    used = 0 if r is None else len(r) * cycle_cost
+                self.n_evals += used
+                if left[0] is not None:
+                    left[0] -= used
+                if r is not None and len(r) > 0:
+                    out.append(r)
+            return out
 
-        # Build argument list — each worker gets a unique seed
-        worker_args = [
-            (
-                self.potential,
-                self.config,
-                path_cv,
-                start_pt,
-                it_seed + trj_idx,   # unique seed per walker
-                self.feature_fn,
-            )
-            for trj_idx in range(n)
-        ]
+        def make_args(trj_idx, cap):
+            if cfg.max_walker_evals is not None:
+                cap = cfg.max_walker_evals if cap is None else min(cap, cfg.max_walker_evals)
+            return (self.potential, cfg, path_cv, start_pt,
+                    it_seed + trj_idx,   # unique seed per walker
+                    self.feature_fn, cap)
 
-        if n_workers <= 1:
-            # --- Serial fallback ---
-            raw = [_run_single_trajectory(a) for a in worker_args]
-        else:
-            # --- Parallel: each worker creates its own Simulation after fork ---
+        def absorb(results):
+            for traj, used, stalled in results:
+                self.n_evals += used
+                if left[0] is not None:
+                    left[0] -= used
+                self.n_stalled += int(stalled)
+                if traj is not None:
+                    out.append(traj)
+
+        chunk = 1 if n_workers <= 1 else n_workers
+        pool = None
+        if n_workers > 1:
             ctx = multiprocessing.get_context("spawn")  # 'spawn' is safe with CUDA
-            with ctx.Pool(processes=n_workers) as pool:
-                raw = pool.map(_run_single_trajectory, worker_args)
-
-        return [r for r in raw if r is not None]
+            pool = ctx.Pool(processes=n_workers)
+        try:
+            for lo in range(0, n, chunk):
+                idxs = list(range(lo, min(lo + chunk, n)))
+                rem = remaining()
+                share = None if rem is None else rem // len(idxs)
+                if share is not None and share < cycle_cost:
+                    self.budget_exhausted = True
+                    break
+                args = [make_args(i, share) for i in idxs]
+                if pool is None:
+                    absorb([_run_walker(a) for a in args])
+                else:
+                    absorb(pool.map(_run_walker, args))
+        finally:
+            if pool is not None:
+                pool.close()
+                pool.join()
+        return out
 
     def refine(self, initial_path: np.ndarray) -> RefinementResult:
         # initial_path is (N, 2)
@@ -261,8 +355,18 @@ class PathRefiner:
         per_iter_times: Dict[str, float] = {}
         n_workers_actual = min(self.config.n_workers, self.config.n_trajectories)
         converged = False
+        budget_hit = False
+        it = -1
+        self.n_evals = 0
+        self.n_stalled = 0
+        self.budget_exhausted = False
+        total = self.config.max_total_evals
 
         for it in range(self.config.n_iterations):
+            if total is not None and self.n_evals >= total:
+                budget_hit = True
+                it -= 1  # this iteration did not run
+                break
             if self.config.verbosity > 0:
                 print(f"--- Iteration {it + 1}/{self.config.n_iterations} "
                       f"[{n_workers_actual} worker(s)] ---")
@@ -277,15 +381,20 @@ class PathRefiner:
             it_seed = self.config.seed + it * self.config.n_trajectories
 
             t0 = time.perf_counter()
-            traj_list = self._collect_trajectories(path_cv, start_pt, it_seed)
+            traj_list = self._collect_trajectories(
+                path_cv, start_pt, it_seed,
+                budget=None if total is None else total - self.n_evals)
             t_walkers = time.perf_counter() - t0
 
             if self.config.verbosity > 0:
                 print(f"  Walkers: {len(traj_list)}/{self.config.n_trajectories} "
                       f"succeeded in {t_walkers:.1f}s")
 
+            if self.budget_exhausted:
+                budget_hit = True
             if not traj_list:
-                print("Warning: No trajectories generated.")
+                if not budget_hit:
+                    print("Warning: No trajectories generated.")
                 break
 
             # Smooth individual trajectories with PrincipalCurve
@@ -343,6 +452,8 @@ class PathRefiner:
                 print("Converged.")
                 converged = True
                 break
+            if budget_hit:
+                break
 
         return RefinementResult(
             initial_path=initial_path,
@@ -352,4 +463,7 @@ class PathRefiner:
             n_iterations_run=it + 1,
             metadata=asdict(self.config),
             timing=per_iter_times,
+            n_evals=self.n_evals,
+            budget_hit=budget_hit,
+            n_walkers_stalled=self.n_stalled,
         )

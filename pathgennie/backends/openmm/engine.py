@@ -191,6 +191,8 @@ class OpenMMEngine:
         self._cache: Dict[int, State] = {}
         self._next_id = 0
         self._lock = threading.Lock()
+        # Total MD steps run through run_segment (= force evaluations, one per step).
+        self.steps_run = 0
 
         devs = [int(d) for d in devices] if devices else []
         if len(set(devs)) != len(devs):
@@ -338,6 +340,7 @@ class OpenMMEngine:
         assert isinstance(handle, int)
         with self._lock:
             state = self._cache[handle]
+            self.steps_run += int(n_steps)
         pool = self._pools.get(device, self._pool)
         ctx = pool.get()
         try:

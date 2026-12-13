@@ -7,6 +7,13 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **Optional cost controls for `PathRefiner.refine`** (PG-001), all off by default:
+  `max_total_evals` (stop cleanly, return the best path so far, `budget_hit=True`),
+  `max_walker_evals` (per-walker cap) and `stall_steps`/`stall_tol` (drop walkers
+  whose progress `s` along the current path has not improved by `stall_tol` for that
+  many MD steps). Evaluations are MD steps, counted by `OpenMMEngine.steps_run`, and
+  are exposed as `RefinementResult.n_evals` / `n_walkers_stalled`. Caps are not
+  overshot by the built-in walker; injected samplers may return `(traj, n_evals)`.
 - **Serial trial scheme** (`pathgennie.scheme: serial`). The probe-until-accepted
   cycle of the original PathGennie (0.0.0) is back as an option next to the default
   parallel swarm: samplers are run from the anchor until one beats the record (best
