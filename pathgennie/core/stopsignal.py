@@ -83,15 +83,18 @@ def stop_on_signal(name, state: StopSignal) -> Iterator[StopSignal]:
                       "handler (or is ignored / handled outside Python)")
             else:
                 def _handler(signum, frame):
-                    if state.received is None:
-                        state.received = signum
-                        # No print() here: it is not reentrant, and the handler can
-                        # interrupt a print already in progress. os.write is safe.
-                        try:
-                            os.write(2, (f"Signal {signum} received: finishing the current cycle, "
-                                         "then writing the final state\n").encode())
-                        except OSError:  # pragma: no cover - stderr closed
-                            pass
+                    if state.received is not None:
+                        # Already stopping. Return at once: a second Event.set() could
+                        # interrupt the first inside its (non-reentrant) lock and deadlock.
+                        return
+                    state.received = signum
+                    # No print() here: it is not reentrant, and the handler can
+                    # interrupt a print already in progress. os.write is safe.
+                    try:
+                        os.write(2, (f"Signal {signum} received: finishing the current cycle, "
+                                     "then writing the final state\n").encode())
+                    except OSError:  # pragma: no cover - stderr closed
+                        pass
                     state.event.set()
 
                 try:

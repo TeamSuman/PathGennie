@@ -415,6 +415,18 @@ def write_trajectory(
         write_native_trajectory(path, topology_info, frames, dt=dt)
 
 
+def atomic_write(path: Path, write) -> None:
+    """Call ``write(tmp)`` on a sibling temp file (same suffix) and rename it over
+    ``path``, so a kill mid-write never truncates an existing valid file."""
+    import os
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.stem}.partial{path.suffix}")
+    write(tmp)
+    os.replace(tmp, path)
+
+
 def make_output_flusher(
     trajectory_path: Path, metrics_path: Path, topology_info: dict[str, object], *,
     dt: float | None = None, wrap_pbc: bool = False,
@@ -427,13 +439,7 @@ def make_output_flusher(
     target; the file is therefore always valid, and the last call of a completed
     run is byte-for-byte what the end-of-run writer produces.
     """
-    import os
-
-    def _atomic(path: Path, write) -> None:
-        path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f"{path.stem}.partial{path.suffix}")
-        write(tmp)
-        os.replace(tmp, path)
+    _atomic = atomic_write
 
     def flush(frames: np.ndarray, metrics: np.ndarray) -> None:
         # metrics first (tiny, always valid), then the trajectory (O(frames) rewrite);

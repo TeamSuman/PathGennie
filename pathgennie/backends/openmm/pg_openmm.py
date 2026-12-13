@@ -39,6 +39,7 @@ from pathgennie.backends.amber.utils import (
     read_rst7_box,
     read_rst7_coords,
     resolve_case_path,
+    atomic_write,
     make_output_flusher,
     wrap_frames_pbc,
     write_metrics_csv,
@@ -56,6 +57,7 @@ from pathgennie.core.progress import DEFAULT_ESCAPE_METRIC
 from pathgennie.core.strategy import resolve_profile
 from pathgennie.utils.config import load_config
 
+from .engine import derive_context_seed
 from .pg_omm import PathGennieMD
 
 
@@ -68,7 +70,12 @@ def build_simulation(
     friction_per_ps: float,
     platform_name: str = "CPU",
     plumed_file: str | None = None,
+    seed: int | None = None,
 ) -> Simulation:
+    """Build the primary Simulation. ``seed`` (when not ``None``) seeds the
+    Langevin integrator with ``derive_context_seed(seed, 0)`` before the Context
+    is created, so a one-worker run is reproducible (OpenMM cannot re-seed a live
+    Context)."""
     if prmtop_path.suffix in {".top", ".itp"} or inpcrd_path.suffix == ".gro":
         gro = GromacsGroFile(str(inpcrd_path))
         top = GromacsTopFile(
@@ -103,6 +110,8 @@ def build_simulation(
         friction_per_ps / unit.picosecond,  # type: ignore
         timestep_ps * unit.picoseconds,  # type: ignore
     )
+    if seed is not None:
+        integrator.setRandomNumberSeed(derive_context_seed(seed, 0))
     platform = Platform.getPlatformByName(platform_name)
     simulation = Simulation(top.topology, system, integrator, platform)
     simulation.context.setPositions(positions)
@@ -178,6 +187,12 @@ def _run(case_dir: Path, config_name: str, stop, stack) -> None:
         if target_projection.ndim == 0:
             target_projection = target_projection.reshape(1)
 
+    # Seed the primary integrator only when the run is reproducible (default: a seed is set).
+    reproducible_md = pg_cfg.get("reproducible_md")
+    if reproducible_md is None:
+        reproducible_md = pg_cfg.get("seed") is not None
+    primary_seed = pg_cfg.get("seed") if reproducible_md else None
+
     system_file = cfg.get("system", {}).get("system_file")
     if system_file is not None:
         system_file_path = resolve_case_path(case_dir, system_file)
@@ -207,6 +222,8 @@ def _run(case_dir: Path, config_name: str, stop, stack) -> None:
                 pressure=float(md_cfg.get("pressure", 1.0))
             )
             
+            if primary_seed is not None and hasattr(integrator, "setRandomNumberSeed"):
+                integrator.setRandomNumberSeed(derive_context_seed(primary_seed, 0))
             platform_name = openmm_cfg.get("platform", "CUDA")
             platform = Platform.getPlatformByName(platform_name)
             simulation = Simulation(top.topology, system, integrator, platform)
@@ -225,6 +242,7 @@ def _run(case_dir: Path, config_name: str, stop, stack) -> None:
             friction_per_ps=float(md_cfg.get("friction_per_ps", 1.0)),
             platform_name=openmm_cfg.get("platform", "CUDA"),
             plumed_file=md_cfg.get("plumed_file", None),
+            seed=primary_seed,
         )
 
     restart_from = pg_cfg.get("restart_from")
@@ -359,10 +377,11 @@ def _run(case_dir: Path, config_name: str, stop, stack) -> None:
     if len(trajectory) > 0:
         if wrap_pbc:
             trajectory = wrap_frames_pbc(trajectory, topology_info)
-        write_trajectory(trajectory_path, topology_info, trajectory, dt=trajectory_dt)
+        atomic_write(trajectory_path,
+                     lambda t: write_trajectory(t, topology_info, trajectory, dt=trajectory_dt))
     else:
         print("No cycle completed: no trajectory written")
-    write_metrics_csv(metrics_path, metrics)
+    atomic_write(metrics_path, lambda t: write_metrics_csv(t, metrics))
 
     if downstream and stop.cut_short:
         print("Stopped by signal: skipping the downstream stage")

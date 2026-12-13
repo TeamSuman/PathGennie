@@ -73,6 +73,7 @@ class RefinementResult:
     n_evals: int = 0            # force evaluations (MD steps) actually used by walkers
     budget_hit: bool = False    # True if refinement stopped on max_total_evals
     n_walkers_stalled: int = 0  # walkers dropped by stall detection
+    n_walkers_truncated: int = 0  # walkers dropped for stopping on max_walker_evals / budget share
 
     def save(self, directory: str):
         os.makedirs(directory, exist_ok=True)
@@ -85,7 +86,8 @@ class RefinementResult:
         with open(os.path.join(directory, "metadata.json"), "w") as f:
             json.dump({**self.metadata, "n_evals": self.n_evals,
                        "budget_hit": self.budget_hit,
-                       "n_walkers_stalled": self.n_walkers_stalled}, f, indent=2)
+                       "n_walkers_stalled": self.n_walkers_stalled,
+                       "n_walkers_truncated": self.n_walkers_truncated}, f, indent=2)
         if self.timing:
             with open(os.path.join(directory, "timing.json"), "w") as f:
                 json.dump(self.timing, f, indent=2)
@@ -98,6 +100,19 @@ class RefinementResult:
 # ---------------------------------------------------------------------------
 # Top-level worker function (must be module-level to be picklable by multiprocessing)
 # ---------------------------------------------------------------------------
+
+class _WalkerResult(tuple):
+    """``(traj, n_evals, stalled)`` plus a ``truncated`` flag (stopped by its eval cap
+    before reaching the target). A tuple subclass so 3-way unpacking and equality
+    with plain tuples keep working."""
+    truncated: bool = False
+
+
+def _walker_result(traj, n_evals, stalled, truncated=False) -> "_WalkerResult":
+    r = _WalkerResult((traj, n_evals, stalled))
+    r.truncated = bool(truncated)
+    return r
+
 
 def _run_single_trajectory(args):
     """Run one walker; return its trajectory (or ``None``). See :func:`_run_walker`."""
@@ -124,7 +139,7 @@ def _run_walker(args):
     eval_cap = args[6] if len(args) > 6 else config.max_walker_evals
     cycle_cost = config.pathgennie_max_trial * config.pathgennie_tau1 + config.pathgennie_tau2
     if eval_cap is not None and eval_cap < cycle_cost:
-        return None, 0, False  # not even one full cycle fits
+        return _walker_result(None, 0, False)  # not even one full cycle fits
 
     # Create a brand-new independent Simulation inside this worker process.
     # This is the key: each process gets its own system + integrator + context.
@@ -141,7 +156,7 @@ def _run_walker(args):
         s, z = path_cv.compute(np.atleast_2d(features))
         return np.array([s])
 
-    guard = {"best_s": -np.inf, "best_at": 0, "stalled": False}
+    guard = {"best_s": -np.inf, "best_at": 0, "stalled": False, "truncated": False}
 
     def _converge_fn(coords, path_cv, target):
         features = feature_fn(coords)
@@ -155,8 +170,11 @@ def _run_walker(args):
         elif config.stall_steps is not None and used - guard["best_at"] >= config.stall_steps:
             guard["stalled"] = True
             return True
-        # Stop before a cycle that could exceed the cap.
-        return eval_cap is not None and used + cycle_cost > eval_cap
+        # Stop before a cycle that could exceed the cap (target not reached: truncated).
+        if eval_cap is not None and used + cycle_cost > eval_cap:
+            guard["truncated"] = True
+            return True
+        return False
 
     # Imported here rather than at module scope: refinement itself is
     # engine-agnostic, and only this default OpenMM sampler needs OpenMM.
@@ -187,13 +205,13 @@ def _run_walker(args):
 
     n_evals = int(pathgennie.engine.steps_run)
     if guard["stalled"]:
-        return None, n_evals, True  # no progress: drop the walker
+        return _walker_result(None, n_evals, True)  # no progress: drop the walker
     if len(traj) == 0:
-        return None, n_evals, False
+        return _walker_result(None, n_evals, False, guard["truncated"])
 
     # Convert Angstrom trajectory frames → 2D feature space
     traj_features = np.array([feature_fn(pt) for pt in traj])
-    return traj_features, n_evals, False
+    return _walker_result(traj_features, n_evals, False, guard["truncated"])
 
 
 # ---------------------------------------------------------------------------
@@ -237,6 +255,8 @@ class PathRefiner:
         self.sampler = sampler
         self.n_evals = 0             # force evaluations (MD steps) used by walkers so far
         self.n_stalled = 0           # walkers dropped by stall detection
+        self.n_truncated = 0         # walkers dropped for stopping on an eval cap
+        self.nn_backend_resolved: Optional[str] = None
         self.budget_exhausted = False
         # Parent keeps one simulation for quick CV evaluation -- only meaningful
         # for the built-in OpenMM path, so skip it when a sampler is injected.
@@ -313,11 +333,17 @@ class PathRefiner:
                     self.feature_fn, cap)
 
         def absorb(results):
-            for traj, used, stalled in results:
+            for res in results:
+                traj, used, stalled = res
                 self.n_evals += used
                 if left[0] is not None:
                     left[0] -= used
                 self.n_stalled += int(stalled)
+                if traj is not None and getattr(res, "truncated", False):
+                    # Stopped by its cap (max_walker_evals / budget share) before the
+                    # target: an incomplete path must not feed the consensus.
+                    self.n_truncated += 1
+                    traj = None
                 if traj is not None:
                     out.append(traj)
 
@@ -334,6 +360,7 @@ class PathRefiner:
         if n_workers > 1:
             ctx = multiprocessing.get_context("spawn")  # 'spawn' is safe with CUDA
             pool = ctx.Pool(processes=n_workers)
+        clean = False
         try:
             for lo in range(0, n, chunk):
                 idxs = list(range(lo, min(lo + chunk, n)))
@@ -347,9 +374,13 @@ class PathRefiner:
                     absorb([_run_walker(a) for a in args])
                 else:
                     absorb(pool.map(_run_walker, args))
+            clean = True
         finally:
             if pool is not None:
-                pool.close()
+                if clean:
+                    pool.close()
+                else:  # exception / KeyboardInterrupt: do not wait for running walkers
+                    pool.terminate()
                 pool.join()
         return out
 
@@ -375,6 +406,7 @@ class PathRefiner:
                       + self.config.pathgennie_tau2)
         self.n_evals = 0
         self.n_stalled = 0
+        self.n_truncated = 0
         self.budget_exhausted = False
         total = self.config.max_total_evals
 
@@ -397,6 +429,7 @@ class PathRefiner:
             it_seed = self.config.seed + it * self.config.n_trajectories
 
             t0 = time.perf_counter()
+            n_trunc_before = self.n_truncated
             traj_list = self._collect_trajectories(
                 path_cv, start_pt, it_seed,
                 budget=None if total is None else total - self.n_evals)
@@ -409,6 +442,9 @@ class PathRefiner:
             if self.budget_exhausted:
                 budget_hit = True
             if not traj_list:
+                if total is not None and self.n_truncated > n_trunc_before:
+                    budget_hit = True  # every walker was cut short by its budget share
+                    n_run -= 1         # no usable iteration happened
                 if not budget_hit:
                     print("Warning: No trajectories generated.")
                 break
@@ -426,8 +462,10 @@ class PathRefiner:
             t1 = time.perf_counter()
             from .ensemblerefiner import make_ensemble_refiner
 
+            from .ensemblerefiner import resolve_backend
+            self.nn_backend_resolved = resolve_backend(self.config.nn_backend)
             refiner = make_ensemble_refiner(
-                backend=self.config.nn_backend,
+                backend=self.nn_backend_resolved,
                 hidden_dim=self.config.nn_hidden_dim, device=self.config.device,
                 seed=self.config.seed,
             )
@@ -478,9 +516,10 @@ class PathRefiner:
             path_history=path_history,
             converged=converged,
             n_iterations_run=n_run,
-            metadata=asdict(self.config),
+            metadata={**asdict(self.config), "nn_backend_resolved": self.nn_backend_resolved},
             timing=per_iter_times,
             n_evals=self.n_evals,
             budget_hit=budget_hit,
             n_walkers_stalled=self.n_stalled,
+            n_walkers_truncated=self.n_truncated,
         )

@@ -49,12 +49,14 @@ the Context, and OpenMM offers no way to re-seed it afterwards:
 The engine therefore never rebuilds or reinitialises a Context per segment. Instead
 every trial's *velocities* are drawn from the trial's seed
 (``setVelocitiesToTemperature(T, seed)``), and, with ``reproducible=True``, every
-*cloned* pool Context gets a deterministic thermostat seed (``seed`` + its index) at
-construction. The thermostat noise of a trial is then a function of which pooled
+*cloned* pool Context gets a deterministic thermostat seed at construction, derived
+by :func:`derive_context_seed` (a ``SeedSequence`` of ``(seed, index)``, so replicas
+with consecutive master seeds do not share thermostat streams). With
+``reproducible=True`` but no ``seed`` the clones are seeded randomly (0). The thermostat noise of a trial is then a function of which pooled
 Context ran it and of that Context's history, so it is exactly reproducible only
 with a single worker; the primary Simulation Context keeps whatever seed its
-integrator was built with (seed the integrator before building the Simulation if
-you need that stream fixed too). Deterministic integrators (Verlet) are fully
+integrator was built with (the CLI seeds it with ``derive_context_seed(seed, 0)`` when
+building the Simulation). Deterministic integrators (Verlet) are fully
 reproducible regardless.
 """
 
@@ -165,6 +167,17 @@ def resolve_worker_count(requested, device: Optional[int] = None) -> int:
     return max(1, int(requested))
 
 
+def derive_context_seed(seed: int, index: int) -> int:
+    """Deterministic OpenMM integrator seed for Context ``index`` (0 = primary).
+
+    Uses ``SeedSequence([seed, index])`` so consecutive master seeds give
+    unrelated streams (``seed + index`` would make seed s / clone 1 collide with
+    seed s+1 / the primary). Result is in ``[1, 2**31 - 2]`` (0 means "random").
+    """
+    state = np.random.SeedSequence([int(seed) & 0xFFFFFFFF, int(index)]).generate_state(1)[0]
+    return int(state) % (2**31 - 1) or 1
+
+
 class OpenMMEngine:
     def __init__(
         self,
@@ -260,10 +273,9 @@ class OpenMMEngine:
         if hasattr(integrator, "setRandomNumberSeed"):
             self._clone_counter += 1
             seed = 0  # 0 = OpenMM picks a fresh random seed per clone
-            if self.reproducible:
-                base = self.noise_seed if self.noise_seed is not None else integrator.getRandomNumberSeed()
-                if base is not None:  # distinct, deterministic stream per pooled Context
-                    seed = (int(base) + self._clone_counter) % (2**31 - 1) or 1
+            if self.reproducible and self.noise_seed is not None:
+                # index 0 is the primary Context; clones are 1, 2, ... (global counter)
+                seed = derive_context_seed(self.noise_seed, self._clone_counter)
             integrator.setRandomNumberSeed(seed)
         platform = self.sim.context.getPlatform()
         props = {}

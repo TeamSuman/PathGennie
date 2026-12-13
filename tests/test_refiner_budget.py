@@ -189,9 +189,10 @@ def test_budget_split_does_not_depend_on_n_workers(monkeypatch):
 
 def test_no_empty_iteration_counted_when_budget_runs_out():
     path, mb = _path()
-    free = PathRefiner(mb, _cfg()).refine(path)
-    # Enough for roughly the first iteration only.
-    res = PathRefiner(mb, _cfg(max_total_evals=free.n_evals // 2 + 1)).refine(path)
+    one = PathRefiner(mb, _cfg(n_iterations=1)).refine(path)
+    # Enough for the first iteration (walkers truncated by their share are now dropped,
+    # so it must fully fit) but not for a second one.
+    res = PathRefiner(mb, _cfg(max_total_evals=int(one.n_evals * 1.5))).refine(path)
     assert res.budget_hit and res.n_iterations_run >= 1
     assert res.n_iterations_run == len(res.path_history) - 1  # every counted iteration ran
     res0 = PathRefiner(mb, _cfg(max_total_evals=CYCLE - 1)).refine(path)

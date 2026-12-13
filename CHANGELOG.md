@@ -7,6 +7,19 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Fixed
+- **Seeding and robustness review fixes.** The OpenMM CLI now seeds the primary
+  Langevin integrator (`build_simulation(seed=...)`) when `reproducible_md` is on and a
+  seed is given, so a one-worker run is reproducible. Every Context seed (primary and
+  clones) is `SeedSequence([seed, index])`-derived (`derive_context_seed`), so replicas
+  with consecutive seeds no longer share thermostat streams; `reproducible=True` without
+  a seed leaves clones randomly seeded. The final trajectory/metrics writes in the
+  OpenMM/AMBER/GROMACS CLIs are atomic (temp + rename) like the periodic flush. The
+  stop-signal handler returns at once on a repeated signal (no reentrant `Event.set`).
+  Path refinement: the resolved NN backend is stored in `RefinementResult.metadata`;
+  `PathGennieIterativeLearner(backend=...)`; walkers stopped by `max_walker_evals` or a
+  budget share are dropped from the consensus and counted in `n_walkers_truncated`; the
+  worker pool is terminated on exceptions/KeyboardInterrupt. Docs note that stop/resume
+  and the final frame produce off-grid frames.
 - **Output is no longer written only at the end** (PG-021). The shared driver calls a
   backend flush hook every `pathgennie.flush_freq` cycles (default: `checkpoint_freq`,
   else 100; at most once per `flush_interval_s`, default 900 s, because each flush

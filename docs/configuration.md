@@ -46,11 +46,13 @@ log:          { ... }            # optional: streaming cycles.csv / trials.csv
 | **`devices`** | list[int] | none | **v0.2.0** — GPU indices to spread the swarm across. |
 | **`workers_per_device`** | int | 1 | **v0.2.0** — concurrent segments per GPU (replaces `tau1_workers`). |
 | **`seed`** | int | none | **v0.2.0** — master RNG seed (selection + per-segment seeds). |
-| **`reproducible_md`** | bool | `true` if `seed` | OpenMM: also seed the Langevin noise of the pooled Contexts (once, at construction; no per-segment Context rebuild, so seeded runs are as fast as unseeded ones). Thermostat noise is exactly reproducible only with one worker; velocity draws and selection are always seeded. `false` leaves the pooled Contexts' noise unseeded. |
+| **`reproducible_md`** | bool | `true` if `seed` | OpenMM: also seed the Langevin noise of the primary Context (at build time) and of the pooled Contexts (once, at construction; no per-segment Context rebuild, so seeded runs are as fast as unseeded ones). Each Context's seed is derived from `(seed, context index)` via `numpy.random.SeedSequence`, so neighbouring master seeds give unrelated streams. Thermostat noise is exactly reproducible only with one worker; velocity draws and selection are always seeded. `false` leaves the pooled Contexts' noise unseeded. |
 | **`profile`** | `discovery` \| `sampling` | none | **v0.2.0** — goal preset; fills defaults below explicit keys. |
 | `tau1_workers` | int | — | Legacy alias for `workers_per_device`. |
 | **`scheme`** | `parallel` \| `serial` | `parallel` | Trial scheme, see below. |
 | **`serial`** | mapping | — | Options of the serial scheme, see below. |
+
+> **Frame spacing.** With `trajectory_dt`/`save_freq` the saved frames are on a uniform grid only for an uninterrupted run. A stop/resume (`stop_signal`, `restart_from`) and the always-saved final frame (written even when `max_cycle` is not a multiple of `save_freq`) produce off-grid frames, so the time stamps written from a uniform `dt` are not exact for those frames.
 
 ### Final state and restart file
 

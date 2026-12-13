@@ -35,6 +35,7 @@ from .utils import (
     read_rst7_box,
     read_rst7_coords,
     resolve_case_path,
+    atomic_write,
     make_output_flusher,
     wrap_frames_pbc,
     write_metrics_csv,
@@ -245,10 +246,11 @@ def _run(case_dir: Path, config_name: str, stop, stack) -> None:
     if len(traj) > 0:
         if wrap_pbc:
             traj = wrap_frames_pbc(traj, topology_info)
-        write_trajectory(trajectory_path, topology_info, traj, dt=trajectory_dt)
+        atomic_write(trajectory_path,
+                     lambda t: write_trajectory(t, topology_info, traj, dt=trajectory_dt))
     else:
         print("No cycle completed: no trajectory written")
-    write_metrics_csv(metrics_path, metrics)
+    atomic_write(metrics_path, lambda t: write_metrics_csv(t, metrics))
 
     # Optional downstream enhanced-sampling stage (uses scratch, so before cleanup).
     if downstream and stop.cut_short:

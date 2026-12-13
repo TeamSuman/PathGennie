@@ -24,7 +24,7 @@ from typing import Any, Mapping
 
 import numpy as np
 
-from pathgennie.backends.amber.utils import make_output_flusher, read_native_trajectory
+from pathgennie.backends.amber.utils import atomic_write, make_output_flusher, read_native_trajectory
 from pathgennie.core.box import FrameCoords, call_with_box
 from pathgennie.core.cyclelog import build_cycle_logger
 from pathgennie.core.stopsignal import run_with_stop_signal, stop_on_signal
@@ -543,10 +543,11 @@ def _run(case_dir: Path, config_name: str, stop, stack) -> None:
         traj, metrics = result
     # A stop before the first cycle completed leaves no frames to write.
     if len(traj) > 0:
-        write_trajectory(trajectory_path, topology_info, traj, dt=trajectory_dt)
+        atomic_write(trajectory_path,
+                     lambda t: write_trajectory(t, topology_info, traj, dt=trajectory_dt))
     else:
         print("No cycle completed: no trajectory written")
-    write_metrics_csv(metrics_path, metrics)
+    atomic_write(metrics_path, lambda t: write_metrics_csv(t, metrics))
 
     # Optional downstream enhanced-sampling stage (uses scratch, so before cleanup).
     if downstream and stop.cut_short:

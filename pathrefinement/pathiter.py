@@ -41,6 +41,7 @@ class PathGennieIterativeLearner:
         config=None,  # Replaced default instantiation for cleaner syntax
         output_dir="./pathgennie_output",  # New parameter for saving state
         pc=None,
+        backend="auto",  # consensus-network backend: "auto" | "numpy" | "torch"
     ):
         self.simulation = simulation
         self.topology_file = topology_file
@@ -50,6 +51,7 @@ class PathGennieIterativeLearner:
         self.start = start
         self.end = end
         self.device = device
+        self.backend = backend
         self.verbosity = verbosity
         self.config = config if config is not None else PathGennieConfig()
         self.pc = pc if pc is not None else PrincipalCurve(n_images=100, lam=0.15, n_iter=80, verbose=False)
@@ -113,7 +115,7 @@ class PathGennieIterativeLearner:
         self._log("Refining ensemble paths...", 2)
 
         refiner = make_ensemble_refiner(
-            backend="auto",
+            backend=self.backend,
             hidden_dim=512,
             device=self.device,
         )
