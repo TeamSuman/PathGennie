@@ -9,7 +9,7 @@ import pytest
 from pathgennie.core.driver import PathGennieDriver
 from pathgennie.core.parallel import SerialExecutor
 from pathgennie.core.progress import EscapeMetric
-from tests.test_driver_first_accept import ScriptedEngine
+from test_driver_first_accept import ScriptedEngine
 
 X0 = lambda c: np.array([float(np.asarray(c).reshape(-1, 3)[0, 0])])  # noqa: E731
 
