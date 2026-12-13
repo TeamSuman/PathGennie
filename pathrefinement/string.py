@@ -7,8 +7,8 @@ move it to the minimum free-energy path (MFEP):
 * :class:`MeanForceString` -- restrained sampling at every image; each image
   moves along ``M (mean_cv - center)``, where ``M`` is the metric tensor of the
   CVs (Maragliano et al., JCP 125, 024106 (2006)). With ``M = 1`` and
-  ``gain = 1`` each image moves to its window mean, the update of Rosta et al.,
-  JACS 133, 8934 (2011).
+  ``gain = 1`` each image moves to its window mean and the path is then
+  reparametrised, the update of Rosta et al., JACS 133, 8934 (2011).
 * :class:`SwarmString` -- the string method with swarms of trajectories, Pan,
   Sezer and Roux, JPCB 112, 3432 (2008): short unrestrained trajectories from
   each restrained image; each image moves by the mean drift of its swarm.
@@ -30,11 +30,15 @@ image), and returns the mean CV position and the state to continue from.
 
 ``SwarmString(sample=...)``::
 
-    sample(image, center, n_equil, n_swarm, swarm_size, state) -> (end_cvs, state[, info])
+    sample(image, center, n_equil, n_swarm, swarm_size, state) -> ((start_cvs, end_cvs), state[, info])
 
 runs ``n_equil`` restrained steps, then ``swarm_size`` unrestrained
 trajectories of ``n_swarm`` steps from configurations of that restrained run,
-and returns their final CV values as an array ``[swarm_size, n_cv]``.
+and returns the CV values at the start and at the end of every trajectory, two
+arrays ``[swarm_size, n_cv]``. The drift is taken per trajectory, end minus
+start, as in Pan et al. Taking it from the image centre instead would add the
+offset of the restrained window (start minus centre), which is a mean-force
+step without the metric tensor and usually dominates a short swarm.
 
 ``info`` is an optional dict:
 
@@ -44,10 +48,13 @@ and returns their final CV values as an array ``[swarm_size, n_cv]``.
   coordinates of atoms of equal mass** (distances, angles, mixed units).
   Without it the mean-force string follows the plain free-energy gradient in CV
   space and converges to a different path than the swarm string, whose drift
-  carries ``M`` by construction. Only the direction of ``M`` is used: it is
-  scaled to unit largest eigenvalue, so no CV moves further than ``gain``
-  times its window-mean shift. With very unequal eigenvalues the slow CVs
-  then need a larger ``gain`` (up to the eigenvalue ratio).
+  contains ``M`` through the dynamics. Only the direction of ``M`` is used: it
+  is scaled to unit largest eigenvalue, so the step is never longer than
+  ``gain`` times the window-mean shift. With very unequal eigenvalues the slow
+  CVs then need a larger ``gain`` (up to the eigenvalue ratio). With a
+  position-dependent ``M`` the two refiners agree only up to terms of order
+  kT (the swarm drift has a ``kT div M`` term that the MFEP definition of
+  Maragliano et al. does not).
 * ``"calls"``: the force calls the sampler really spent. Without it the refiner
   counts integration steps: ``n_steps`` per image for the mean-force string and
   ``n_equil + swarm_size * n_swarm`` for the swarm string. An MD engine usually
@@ -168,11 +175,20 @@ def _point_to_polyline(points: np.ndarray, line: np.ndarray) -> np.ndarray:
     return np.linalg.norm(ap - tp[..., None] * ab, axis=-1).min(axis=1)
 
 
-def path_distance(path: np.ndarray, reference: np.ndarray) -> float:
-    """Symmetric mean distance between two continuous polylines in CV space."""
-    p = reparametrize(path, 4 * len(path))
-    r = np.asarray(reference, dtype=float)
-    return 0.5 * float(_point_to_polyline(p, r).mean() + _point_to_polyline(r, np.asarray(path, float)).mean())
+def path_distance(path: np.ndarray, reference: np.ndarray, period=None) -> float:
+    """Symmetric mean distance between two polylines in CV space.
+
+    With ``period`` both are unwrapped and ``path`` is shifted by whole periods so that its first image lies in the
+    same periodic cell as the first image of ``reference``.
+    """
+    q = unwrap(path, period)
+    r = unwrap(reference, period)
+    per = _period(period, q.shape[1])
+    if per is not None:
+        shift = np.where(np.isnan(per), 0.0, np.round((q[0] - r[0]) / np.where(np.isnan(per), 1.0, per)) * np.where(np.isnan(per), 0.0, per))
+        q = q - shift
+    p = reparametrize(q, 4 * len(q))
+    return 0.5 * float(_point_to_polyline(p, r).mean() + _point_to_polyline(r, q).mean())
 
 
 # ------------------------------------------------------------------------ result
@@ -182,10 +198,12 @@ class StringResult:
 
     ``path`` is the final path (the average of the last half of the iterations
     when ``average=True``), ``history`` the path after every iteration,
-    ``calls`` the cumulative force calls after every iteration, ``displacement``
-    the mean image displacement of every iteration, ``converged`` whether the
-    stopping rule was met, and ``states`` the sampler states of the images, so a
-    later call can continue from them.
+    ``calls`` the cumulative force calls of this ``run`` after every iteration
+    (a continued run counts from zero again), ``displacement`` the mean image
+    displacement of every iteration, ``converged`` whether the stopping rule
+    was met, and ``states`` the sampler states of the images, so a later call
+    can continue from them. Paths are continuous: with periodic CVs they are
+    not wrapped back into the primary interval.
     """
 
     path: np.ndarray
@@ -219,21 +237,25 @@ def _unpack(ret):
 
 
 class _StringBase:
-    def __init__(self, n_iterations, tol, patience, smoothing, average, max_calls, callback, fixed_ends, period):
+    def __init__(self, n_iterations, tol, window, drift_ratio, smoothing, average, max_calls, callback, fixed_ends,
+                 period, project):
         if n_iterations < 1:
             raise ValueError("n_iterations must be >= 1")
         if not 0.0 <= smoothing < 1.0:
             raise ValueError("smoothing must be in [0, 1)")
+        if window < 2:
+            raise ValueError("window must be >= 2")
         self.n_iterations = int(n_iterations)
         self.tol = tol
-        self.patience = int(patience)
+        self.window = int(window)
+        self.drift_ratio = float(drift_ratio)
         self.smoothing = float(smoothing)
         self.average = bool(average)
         self.max_calls = max_calls
         self.callback = callback
         self.fixed_ends = bool(fixed_ends)
         self.period = period
-        self.project = True
+        self.project = bool(project)
 
     def _displacement(self, image, center, state):  # pragma: no cover - abstract
         """-> (displacement of the image, new state, force calls)."""
@@ -251,6 +273,17 @@ class _StringBase:
             d = perpendicular(d, path, fixed_ends=self.fixed_ends)
         return path + d, calls
 
+    def _stopped_drifting(self, history, start) -> bool:
+        """Over the last ``window`` iterations the path moved by less than ``tol`` in total, and that net movement is
+        less than ``drift_ratio`` of the distance travelled (the path fluctuates instead of drifting)."""
+        w = self.window
+        if len(history) < w:
+            return False
+        seq = ([start] if len(history) == w else [history[-w - 1]]) + history[-w:]
+        net = float(np.linalg.norm(seq[-1] - seq[0], axis=1).mean())
+        travelled = float(sum(np.linalg.norm(b - a, axis=1).mean() for a, b in zip(seq[:-1], seq[1:])))
+        return net < self.tol and (travelled == 0.0 or net < self.drift_ratio * travelled)
+
     def run(self, path: np.ndarray, states: Optional[Sequence[Any]] = None) -> StringResult:
         """Refine ``path`` (``[n_images, n_cv]``). ``states``: sampler states to continue from."""
         p = reparametrize(path, period=self.period)
@@ -261,7 +294,8 @@ class _StringBase:
         if len(st) != m:
             raise ValueError("states must have one entry per image")
         res = StringResult(path=p.copy(), states=st)
-        calls, quiet = 0, 0
+        start = p.copy()
+        calls = 0
         for it in range(self.n_iterations):
             new, used = self._step(p, st)
             new = reparametrize(_smooth(new, self.smoothing))
@@ -273,11 +307,9 @@ class _StringBase:
             res.displacement.append(disp)
             if self.callback is not None:
                 self.callback(it, p, calls)
-            if self.tol is not None:
-                quiet = quiet + 1 if disp < self.tol else 0
-                if quiet >= self.patience:
-                    res.converged = True
-                    break
+            if self.tol is not None and self._stopped_drifting(res.history, start):
+                res.converged = True
+                break
             if self.max_calls is not None and calls >= self.max_calls:
                 break
         if self.average and res.history:
@@ -288,13 +320,49 @@ class _StringBase:
         return res
 
 
+_COMMON = """
+    n_iterations:
+        Run at most this many iterations.
+    tol, window, drift_ratio:
+        Stopping rule, off when ``tol`` is None. The run stops once, over the
+        last ``window`` iterations, the path moved by less than ``tol`` in
+        total (mean over images, CV units) **and** this net movement is less
+        than ``drift_ratio`` of the distance it travelled, i.e. it fluctuates
+        rather than drifts. The size of one step alone says nothing: it scales
+        with gain / (restraint stiffness) and is small far from the MFEP too.
+        A drift slower than the sampling noise over ``window`` iterations
+        cannot be seen; choose ``window`` accordingly. Without sampling noise
+        the rule never fires; use ``n_iterations``.
+    smoothing:
+        Optional light smoothing of the path before reparametrisation (0 to 1).
+    average:
+        Return the average of the last half of the iterations (lower noise).
+    max_calls:
+        Force-call budget, tested after each iteration: the run stops after
+        the iteration in which it is reached, so it can be exceeded by up to
+        one iteration.
+    callback:
+        ``callback(iteration, path, calls)`` after every iteration.
+    fixed_ends:
+        Keep the end images (default; they are then not sampled) or let them relax.
+    period:
+        One entry per CV: its period, or None for a non-periodic CV.
+    project:
+        Remove the component of the update along the path before the
+        reparametrisation. Default False: the reparametrisation already
+        removes motion along the path (the simplified string of E, Ren and
+        Vanden-Eijnden, JCP 126, 164103 (2007)), and with central-difference
+        tangents the projected update does not settle beyond about 20 images.
+"""
+
+
 class MeanForceString(_StringBase):
-    """Mean-force (restrained-mean) string.
+    __doc__ = """Mean-force (restrained-mean) string.
 
     Each iteration runs ``n_steps`` restrained steps per image and moves every
-    image by ``gain`` times the perpendicular part of ``M (mean_cv - center)``;
-    the path is then reparametrised to equal arc length. ``M`` is the metric
-    tensor reported by the sampler (``info["metric"]``), the identity if absent.
+    image by ``gain`` times ``M (mean_cv - center)``; the path is then
+    reparametrised to equal arc length. ``M`` is the metric tensor reported by
+    the sampler (``info["metric"]``), the identity if absent.
 
     Parameters
     ----------
@@ -304,37 +372,24 @@ class MeanForceString(_StringBase):
     n_steps:
         Restrained steps per image and iteration.
     gain:
-        Step length; with the identity metric, 1 moves each image to its window mean.
-    n_iterations, tol, patience:
-        Run at most ``n_iterations``; with ``tol`` set, stop once the mean image
-        displacement stayed below ``tol`` for ``patience`` iterations. A useful
-        ``tol`` is the thermal spread of the window mean, not zero: the path
-        keeps fluctuating by the sampling noise.
-    smoothing:
-        Optional light smoothing of the path before reparametrisation (0 to 1).
-    average:
-        Return the average of the last half of the iterations (lower noise).
-    max_calls:
-        Optional force-call budget.
-    callback:
-        ``callback(iteration, path, calls)`` after every iteration.
-    fixed_ends:
-        Keep the end images (default; they are then not sampled) or let them relax.
-    period:
-        One entry per CV: its period, or None for a non-periodic CV.
-
+        Step length; with the identity metric, 1 moves each image to its window
+        mean (before reparametrisation).""" + _COMMON + """
     Notes
     -----
     The restraint must be stiff enough that each window stays on its image
     (window spread well below the image spacing); with a soft restraint the
     windows slide into the basins and the path cuts the corner of the MFEP.
+    The fixed point is the MFEP of the free energy smoothed by the restraint
+    (a Gaussian of variance kT / k per CV), so a small bias of that order
+    remains at finite temperature.
     """
 
     def __init__(self, sample: Callable, n_steps: int, gain: float = 1.0, n_iterations: int = 100,
-                 tol: Optional[float] = None, patience: int = 3, smoothing: float = 0.0, average: bool = False,
-                 max_calls: Optional[int] = None, callback: Optional[Callable] = None, fixed_ends: bool = True,
-                 period: Optional[Sequence] = None):
-        super().__init__(n_iterations, tol, patience, smoothing, average, max_calls, callback, fixed_ends, period)
+                 tol: Optional[float] = None, window: int = 10, drift_ratio: float = 0.5, smoothing: float = 0.0,
+                 average: bool = False, max_calls: Optional[int] = None, callback: Optional[Callable] = None,
+                 fixed_ends: bool = True, period: Optional[Sequence] = None, project: bool = False):
+        super().__init__(n_iterations, tol, window, drift_ratio, smoothing, average, max_calls, callback, fixed_ends,
+                         period, project)
         if n_steps < 1:
             raise ValueError("n_steps must be >= 1")
         if gain <= 0.0:
@@ -349,41 +404,66 @@ class MeanForceString(_StringBase):
             metric = np.asarray(metric, dtype=float)
             if metric.shape != (center.size, center.size):
                 raise ValueError("info['metric'] must have shape [n_cv, n_cv]")
-            d = metric @ d / np.linalg.eigvalsh(0.5 * (metric + metric.T)).max()
+            top = float(np.linalg.eigvalsh(0.5 * (metric + metric.T)).max())
+            if not top > 0.0:
+                raise ValueError("info['metric'] must have a positive eigenvalue")
+            d = metric @ d / top
         return self.gain * d, state, info.get("calls", self.n_steps)
 
 
 class SwarmString(_StringBase):
-    """String method with swarms of trajectories (Pan, Sezer and Roux 2008).
+    __doc__ = """String method with swarms of trajectories (Pan, Sezer and Roux 2008).
 
     Each iteration runs ``n_equil`` restrained steps per image, launches
     ``swarm_size`` unrestrained trajectories of ``n_swarm`` steps and moves each
-    image by the mean drift of its swarm. ``project=True`` (default) removes the
-    drift along the path before reparametrisation.
+    image by ``gain`` times the mean drift of its swarm, the drift of a
+    trajectory being its end CVs minus its start CVs.
 
-    ``sample(image, center, n_equil, n_swarm, swarm_size, state) -> (end_cvs, state[, info])``;
-    the other parameters are as for :class:`MeanForceString`. The swarm drift
-    already contains the metric tensor, so no ``info["metric"]`` is used.
-    """
+    The drift contains the metric tensor through the dynamics (to leading
+    order ``-tau M grad F`` plus a ``kT div M`` term and inertial corrections),
+    so no ``info["metric"]`` is used. It is small for short swarms and grows
+    with ``n_swarm``; expect more iterations than for the mean-force string, or
+    use ``gain > 1`` (which amplifies the sampling noise by the same factor).
+    The start configurations should be decorrelated: choose ``n_equil`` of
+    several correlation times of the restrained window per swarm member, or
+    accept a noisier drift.
 
-    def __init__(self, sample: Callable, n_equil: int, n_swarm: int, swarm_size: int, project: bool = True,
-                 n_iterations: int = 100, tol: Optional[float] = None, patience: int = 3, smoothing: float = 0.0,
-                 average: bool = False, max_calls: Optional[int] = None, callback: Optional[Callable] = None,
-                 fixed_ends: bool = True, period: Optional[Sequence] = None):
-        super().__init__(n_iterations, tol, patience, smoothing, average, max_calls, callback, fixed_ends, period)
+    Parameters
+    ----------
+    sample:
+        ``sample(image, center, n_equil, n_swarm, swarm_size, state) ->
+        ((start_cvs, end_cvs), state[, info])`` (see the module docstring).
+    n_equil, n_swarm, swarm_size:
+        Restrained steps, steps per swarm trajectory, trajectories per image.
+    gain:
+        Multiplies the mean drift.""" + _COMMON
+
+    def __init__(self, sample: Callable, n_equil: int, n_swarm: int, swarm_size: int, project: bool = False,
+                 gain: float = 1.0, n_iterations: int = 100, tol: Optional[float] = None, window: int = 10,
+                 drift_ratio: float = 0.5, smoothing: float = 0.0, average: bool = False,
+                 max_calls: Optional[int] = None, callback: Optional[Callable] = None, fixed_ends: bool = True,
+                 period: Optional[Sequence] = None):
+        super().__init__(n_iterations, tol, window, drift_ratio, smoothing, average, max_calls, callback, fixed_ends,
+                         period, project)
         if min(n_equil, n_swarm, swarm_size) < 1:
             raise ValueError("n_equil, n_swarm and swarm_size must be >= 1")
+        if gain <= 0.0:
+            raise ValueError("gain must be > 0")
         self.sample = sample
         self.n_equil, self.n_swarm, self.swarm_size = int(n_equil), int(n_swarm), int(swarm_size)
-        self.project = bool(project)
+        self.gain = float(gain)
 
     def _displacement(self, image, center, state):
-        ends, state, info = _unpack(self.sample(image, center, self.n_equil, self.n_swarm, self.swarm_size, state))
-        ends = np.asarray(ends, dtype=float)
-        if ends.shape != (self.swarm_size, center.size):
-            raise ValueError("swarm sampler must return an array [swarm_size, n_cv]")
-        drift = wrap(ends - center, self.period).mean(axis=0)
-        return drift, state, info.get("calls", self.n_equil + self.swarm_size * self.n_swarm)
+        value, state, info = _unpack(self.sample(image, center, self.n_equil, self.n_swarm, self.swarm_size, state))
+        try:
+            starts, ends = (np.asarray(v, dtype=float) for v in value)
+        except (TypeError, ValueError):
+            raise ValueError("swarm sampler must return (start_cvs, end_cvs)") from None
+        shape = (self.swarm_size, center.size)
+        if starts.shape != shape or ends.shape != shape:
+            raise ValueError("swarm sampler must return (start_cvs, end_cvs), each [swarm_size, n_cv]")
+        drift = wrap(ends - starts, self.period).mean(axis=0)
+        return self.gain * drift, state, info.get("calls", self.n_equil + self.swarm_size * self.n_swarm)
 
 
 # --------------------------------------------------------------- reference sampler
@@ -486,4 +566,4 @@ class LangevinSampler:
         xe, _, _, _, _ = self._run(xs, vs, gs, n_swarm)
         info = self._info(c0)
         info.pop("metric", None)
-        return self.scale * xe[:, :self.n_cv], (x, v, g), info
+        return (self.scale * xs[:, :self.n_cv], self.scale * xe[:, :self.n_cv]), (x, v, g), info

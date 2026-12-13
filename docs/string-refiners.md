@@ -8,7 +8,7 @@ PathGennie path, and move it towards the minimum free-energy path (MFEP).
 |---|---|---|---|
 | walker protocol (default) | `PathRefiner` | PathGennie walkers along a path CV, then a principal-curve consensus | this package |
 | mean-force string | `MeanForceString` | restrained sampling at each image; each image moves along M·(window mean − image), M the metric tensor of the CVs | Rosta et al., JACS 133, 8934 (2011); Maragliano et al., JCP 125, 024106 (2006) |
-| swarm string | `SwarmString` | short free trajectories from each restrained image; each image moves by the mean drift | Pan, Sezer, Roux, JPCB 112, 3432 (2008) |
+| swarm string | `SwarmString` | short free trajectories from each restrained image; each image moves by the mean drift of its trajectories (end minus start) | Pan, Sezer, Roux, JPCB 112, 3432 (2008) |
 
 Both string refiners need NumPy only and are engine-agnostic: the dynamics are a callable.
 
@@ -38,7 +38,7 @@ def restrained_mean(image, center, n_steps, state):
 
 def swarm(image, center, n_equil, n_swarm, swarm_size, state):
     """n_equil restrained steps, then swarm_size free runs of n_swarm steps.
-    Return (end CVs [swarm_size, n_cv], state, {"calls": force calls spent})."""
+    Return ((start CVs, end CVs), state, {"calls": force calls spent}), each array [swarm_size, n_cv]."""
     ...
 ```
 
@@ -82,23 +82,27 @@ molecular system.
 
 | system | walker protocol | mean-force string | swarm string | surface-accelerated string (external, ndfes) |
 |---|---|---|---|---|
-| three 2-D model surfaces at kT = 1, 24 seeds each, threshold 0.02 from the exact MFEP | reaches it in 0 / 0 / 8 seeds (only from the mildest start on one surface, 247 000 calls) | 24 / 24 / 24 seeds, 31 000–533 000 calls (stiff restraint) | 24 / 23 / 24 seeds, 29 000–485 000 calls (5-step swarms); 80-step swarms fail | 24 / 23 / 21 seeds, 50 000–137 000 calls |
+| three 2-D model surfaces at kT = 1, 24 seeds each, threshold 0.02 from the exact MFEP | reaches it in 0 / 0 / 8 seeds (only from the mildest start on one surface, 247 000 calls) | 24 / 24 / 24 seeds, 31 000–533 000 calls (stiff restraint) | not measured (see below) | 24 / 23 / 21 seeds, 50 000–137 000 calls |
 | Br⁻ + t-BuCl, PM6, four generated seeds (E2, HCl elimination, two SN2) | 176 000, 497 000 and 1.06 million calls; one seed fails | all four pass at 72 800 calls | not run | 442 000 calls; path geometry equally close to the saddles |
-| Müller-Brown example in this repository (4 seeds) | not run | 4/4, 82 800 calls | 4/4, 93 600 calls | not run |
+| Müller-Brown example in this repository (4 seeds) | not run | 4/4, 82 800 calls | 4/4, 348 700 calls | not run |
 
 The first two rows are from the group's PathGennie QM/MM benchmark of December 2026, run with research scripts, not
-with this module; the last row is reproduced by `examples/refinement_comparison/`. Three caveats on the first two rows:
+with this module; the last row is reproduced by `examples/refinement_comparison/` and counts every force call.
+Caveats on the first two rows:
 
-- **Call counting.** The benchmark counted integration steps. A started run costs one more force call, so the 5-step
-  swarms are undercounted by up to 20 % of their swarm part; the swarm numbers are lower bounds. The example row
-  counts every force call.
+- **Swarm string.** The benchmark's "swarm" arms took the drift from the image centre, not per trajectory. For short
+  swarms that step is mostly the offset of the restrained window, i.e. a mean-force step, so those arms were a hybrid
+  and are not quoted here. The swarm string of this module follows Pan et al. (end minus start).
+- **Call counting.** The benchmark counted integration steps; a started run costs one more force call (under 1 % for
+  the mean-force arms).
 - **Metric tensor.** The model surfaces use Cartesian CVs with unit masses, where `M` is the identity. The molecular
   row used bond distances without `M`: the reported test there is the saddle (geometry and energy), which does not
   depend on `M`; the route between stationary points was not compared with a metric-corrected string.
-- **End images.** The benchmark sampled the fixed end images as well (about 10 % of the calls of both strings).
+- **End images.** The benchmark sampled the fixed end images as well (about 10 % of the calls).
 
-**Reading.** On these systems the mean-force string reaches the reference from every seed, and the swarm string with
-short swarms is close to it in cost and accuracy (see the caveat on call counting). Both need a restraint stiff enough to hold each window on its
+**Reading.** On these systems the mean-force string reaches the reference from every seed at the lowest cost. In the
+example the swarm string needs about four times its force calls for the same tolerance: the drift of a short free
+trajectory is small, so more iterations are needed. Both need a restraint stiff enough to hold each window on its
 image: with a softer restraint the mean-force string reached the threshold in only 5 / 6 / 0 seeds. The walker protocol needs no restraint set-up and works directly on a generated path, but costs more calls. The
 surface-accelerated string (Giese et al., JCTC 2024; FE-ToolKit `ndfes`) also returns the free-energy profile and is
 worth its set-up when that profile is needed anyway. A good seed still matters: all refiners converge to the channel

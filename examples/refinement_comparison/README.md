@@ -13,7 +13,7 @@ Measured, every force call counted, end images not sampled (4 seeds, 20 images, 
 | refiner | seeds reaching the tolerance | median calls to tolerance | final distance |
 |---|---|---|---|
 | mean-force string | 4/4 | 82 800 | 0.018 |
-| swarm string | 4/4 | 93 600 | 0.020 |
+| swarm string | 4/4 | 348 700 | 0.033 |
 
 See [String refiners](../../docs/string-refiners.md) for the methods, the choice of parameters and the comparison
 with the walker protocol on molecular systems.

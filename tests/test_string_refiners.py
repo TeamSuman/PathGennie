@@ -93,8 +93,9 @@ def test_swarm_string_reaches_the_valley():
 
 def test_stops_on_tolerance_and_on_budget():
     s = sampler(3)
-    res = MeanForceString(s.restrained_mean, n_steps=300, n_iterations=200, tol=0.02, patience=3).run(straight())
-    assert res.converged and res.n_iterations < 200
+    res = MeanForceString(s.restrained_mean, n_steps=300, n_iterations=300, tol=0.02, window=10).run(straight())
+    assert res.converged and res.n_iterations < 300
+    assert path_distance(res.path, reference()) < 0.06            # it stopped on the path, not on the way to it
     s = sampler(4)
     res = MeanForceString(s.restrained_mean, n_steps=100, n_iterations=200, max_calls=5000).run(straight())
     assert not res.converged and res.n_iterations == 4 and res.total_calls == 13 * 401
@@ -134,7 +135,10 @@ def test_custom_sampler_contract_and_validation():
     with pytest.raises(ValueError):
         MeanForceString(exact, n_steps=1).run(straight(5), states=[None] * 4)
     with pytest.raises(ValueError):
-        SwarmString(lambda *a: (np.zeros((3, 2)), None), n_equil=1, n_swarm=1, swarm_size=4, n_iterations=1).run(straight(5))
+        SwarmString(lambda *a: ((np.zeros((3, 2)), np.zeros((3, 2))), None), n_equil=1, n_swarm=1, swarm_size=4,
+                    n_iterations=1).run(straight(5))
+    with pytest.raises(ValueError):                                       # the old contract (end CVs only) is refused
+        SwarmString(lambda *a: (np.zeros((4, 2)), None), n_equil=1, n_swarm=1, swarm_size=4, n_iterations=1).run(straight(5))
 
 
 # ------------------------------------------------- review of 13 Dec 2026: stricter checks
@@ -147,15 +151,22 @@ def exact_valley(k=200.0):
 
 def test_update_is_perpendicular_to_the_path_for_interior_images():
     p = reparametrize(np.stack([np.linspace(-1, 1, 11), 0.3 * np.sin(np.linspace(0, 3, 11))], axis=1))
-    mf = MeanForceString(lambda i, c, n, s: (c + np.array([0.05, 0.02]), None), n_steps=1)
+    mf = MeanForceString(lambda i, c, n, s: (c + np.array([0.05, 0.02]), None), n_steps=1, project=True)
     new, calls = mf._step(p, [None] * 11)
     d, t = new - p, tangents(p)
     assert np.allclose(np.sum(d[1:-1] * t[1:-1], axis=1), 0.0, atol=1e-12)
     assert np.linalg.norm(d[1:-1], axis=1).max() > 1e-3                 # and it did move
     assert np.all(d[0] == 0.0) and np.all(d[-1] == 0.0) and calls == 9
-    sw = SwarmString(lambda i, c, a, b, n, s: (np.tile(c + np.array([0.05, 0.02]), (n, 1)), None), 1, 1, 4, project=False)
+    # swarm: the drift is end minus START of each trajectory; the offset of the starts from the centre must not enter
+    def swarm(i, c, a, b, n, s):
+        starts = np.tile(c + np.array([0.3, -0.2]), (n, 1))
+        return (starts, starts + np.array([0.05, 0.02])), None
+
+    sw = SwarmString(swarm, 1, 1, 4)
     new, _ = sw._step(p, [None] * 11)
     assert np.allclose(new[1:-1] - p[1:-1], [0.05, 0.02])               # project=False keeps the full drift
+    new, _ = SwarmString(swarm, 1, 1, 4, gain=2.0, project=True)._step(p, [None] * 11)
+    assert np.allclose(np.sum((new - p)[1:-1] * t[1:-1], axis=1), 0.0, atol=1e-12)
 
 
 def test_fixed_ends_are_not_sampled_and_free_ends_relax():
@@ -243,3 +254,92 @@ def test_periodic_cvs_cross_the_boundary():
     assert path_distance(bad.path, ref) > 0.1                              # without the period the wrapped means break it
     with pytest.raises(ValueError):
         wrap(np.zeros(2), [1.0])
+
+
+# ------------------------------------------------- Fable reviews of 13 Dec 2026
+def test_stopping_rule_does_not_fire_while_the_path_still_drifts():
+    """A stiff restraint makes every step small; that alone must not count as converged."""
+    res = MeanForceString(exact_valley(k=2000.0), n_steps=1, n_iterations=60, tol=0.005).run(straight())
+    assert not res.converged and path_distance(res.path, reference()) > 0.2
+    with pytest.raises(ValueError):
+        MeanForceString(exact_valley(), n_steps=1, window=1)
+
+
+def test_unprojected_update_settles_with_many_images_and_images_are_equally_spaced():
+    """Default project=False: noise-free, 60 images, the displacement decays to zero (the projected one does not)."""
+    res = MeanForceString(exact_valley(), n_steps=1, n_iterations=4000).run(straight(60))
+    assert res.displacement[-1] < 1e-9
+    seg = np.linalg.norm(np.diff(res.path, axis=0), axis=1)
+    assert np.allclose(seg, seg.mean(), rtol=1e-3)
+    assert path_distance(res.path, reference()) < 0.02
+
+
+def test_average_and_smoothing_are_applied():
+    s = sampler(21)
+    res = MeanForceString(s.restrained_mean, n_steps=50, n_iterations=20, average=True).run(straight())
+    assert np.allclose(res.path, reparametrize(np.mean(res.history[10:], axis=0)))
+    assert not np.allclose(res.path, res.history[-1])
+    zig = straight(9).copy(); zig[1:-1:2, 1] += 0.2
+    still = lambda i, c, n, st: (c, None)                                 # noqa: E731  (no force: only smoothing acts)
+    rough = MeanForceString(still, n_steps=1, n_iterations=1).run(zig).path
+    smooth = MeanForceString(still, n_steps=1, n_iterations=1, smoothing=0.5).run(zig).path
+    assert np.abs(smooth[:, 1]).max() < 0.6 * np.abs(rough[:, 1]).max()
+
+
+def test_metric_is_scaled_to_its_largest_eigenvalue_and_must_be_positive():
+    mf = MeanForceString(lambda i, c, n, s: (c + np.array([0.1, 0.1]), None, {"metric": np.diag([4.0, 100.0])}), n_steps=1)
+    d, _, _ = mf._displacement(1, np.zeros(2), None)
+    assert np.allclose(d, [0.004, 0.1])
+    bad = MeanForceString(lambda i, c, n, s: (c, None, {"metric": np.zeros((2, 2))}), n_steps=1, n_iterations=1)
+    with pytest.raises(ValueError):
+        bad.run(straight(5))
+
+
+def test_langevin_sampler_samples_the_restrained_distribution():
+    """Flat potential, scaled CVs: the window mean is the centre and the CV variance is kT / k."""
+    flat = lambda z: np.zeros_like(z)                                     # noqa: E731
+    s = LangevinSampler(flat, n_dim=2, kT=0.5, dt=0.01, friction=3.0, k=100.0, seed=5, cv_scale=[1.0, 3.0], skip_fraction=0.0)
+    c = np.array([0.3, -1.2]); state = None; means = []; sq = []
+    for _ in range(40):
+        mean, state, _ = s.restrained_mean(0, c, 500, state)
+        means.append(mean); sq.append((np.array([1.0, 3.0]) * state[0] - c) ** 2)
+    assert np.allclose(np.mean(means, axis=0), c, atol=0.02)
+    (starts, ends), _, _ = s.swarm(0, c, 4000, 1, 200, state)
+    assert np.allclose(starts.var(axis=0), 0.5 / 100.0, rtol=0.35)        # kT / k in CV units, both CVs
+
+
+def test_swarm_members_start_apart_with_thermal_velocities():
+    flat = lambda z: np.zeros_like(z)                                     # noqa: E731
+    s = LangevinSampler(flat, n_dim=2, kT=0.5, dt=0.01, friction=1e-9, k=100.0, seed=6)
+    (starts, ends), _, info = s.swarm(0, np.zeros(2), 2000, 10, 400, None)
+    assert len({tuple(np.round(x, 12)) for x in starts}) == 400            # distinct start configurations
+    disp = ends - starts                                                  # ballistic: variance kT (n dt)^2
+    assert np.allclose(disp.var(axis=0), 0.5 * (10 * 0.01) ** 2, rtol=0.25)
+    assert abs(disp.mean()) < 0.01 and info["calls"] == 1 + 2000 + 400 * 10
+
+
+def test_periodic_swarm_and_periodic_path_distance():
+    period = [2 * np.pi, None]
+    xs = np.linspace(2.6, 3.8, 13)
+
+    def swarm(image, center, n_equil, n_swarm, size, state):              # trajectories that cross the boundary
+        start = np.array([center[0], center[1]])
+        end = np.array([center[0], center[1] + 0.5 * (np.sin(center[0]) - center[1])])
+        w = lambda v: np.array([(v[0] + np.pi) % (2 * np.pi) - np.pi, v[1]])   # noqa: E731
+        return (np.tile(w(start), (size, 1)) - [2 * np.pi, 0.0], np.tile(w(end), (size, 1))), None
+
+    start = np.stack([xs, np.zeros(13)], axis=1); start[[0, -1], 1] = np.sin(xs[[0, -1]])
+    ref = np.stack([np.linspace(2.6, 3.8, 200), np.sin(np.linspace(2.6, 3.8, 200))], axis=1)
+    good = SwarmString(swarm, 1, 1, 3, n_iterations=60, period=period).run(start)
+    assert path_distance(good.path, ref) < 0.01
+    bad = SwarmString(swarm, 1, 1, 3, n_iterations=3).run(start)
+    assert path_distance(bad.path, ref) > 1.0
+    shifted = good.path + [2 * np.pi, 0.0]
+    assert path_distance(shifted, ref) > 5.0 and path_distance(shifted, ref, period=period) < 0.01
+
+
+def test_continued_run_counts_calls_from_zero():
+    s = sampler(8)
+    mf = MeanForceString(s.restrained_mean, n_steps=10, n_iterations=5)
+    first = mf.run(straight()); second = mf.run(first.path, states=first.states)
+    assert first.total_calls == 13 * 51 and second.total_calls == 13 * 50 and s.calls == 13 * 101
