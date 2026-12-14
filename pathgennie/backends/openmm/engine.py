@@ -205,8 +205,12 @@ class OpenMMEngine:
         self._cache: Dict[int, State] = {}
         self._next_id = 0
         self._lock = threading.Lock()
-        # Total MD steps run through run_segment (= force evaluations, one per step).
+        # Total MD steps run through run_segment and run_until (= force evaluations,
+        # one per step).
         self.steps_run = 0
+        # Context global parameters (e.g. a bias strength) applied before every
+        # segment; see set_global_parameters.
+        self._global_params: Dict[str, float] = {}
 
         devs = [int(d) for d in devices] if devices else []
         if len(set(devs)) != len(devs):
@@ -343,6 +347,100 @@ class OpenMMEngine:
             state = self._cache[handle]
         return self._store(state)
 
+    def _prepare_context(self, ctx: Context, state: State, seed: int,
+                         randomize_velocities: bool):
+        """Load ``state`` into a pooled Context, apply pending global parameters and
+        (optionally) redraw velocities. Returns the integrator.
+
+        The Context and its thermostat RNG are reused, never reseeded or rebuilt
+        here: each Context is seeded once, at construction (see the module
+        docstring). Per-trial randomness comes from the seeded velocity draw only.
+        """
+        ctx.setState(state)
+        integrator = ctx.getIntegrator()
+        with self._lock:
+            params = dict(self._global_params)
+        for name, value in params.items():
+            ctx.setParameter(name, float(value))
+        if randomize_velocities:
+            ctx.setVelocitiesToTemperature(self.temperature, int(seed))
+        return integrator
+
+    def set_global_parameters(self, **params: float) -> None:
+        """Set Context global parameters (e.g. the strength of a bias force) for all
+        subsequent ``run_segment`` / ``run_until`` calls.
+
+        Values are stored under the engine lock and applied with
+        ``ctx.setParameter`` to whichever pooled Context runs the next segment, so
+        the call is safe while segments are in flight (they keep the values they
+        started with). The corresponding ``addGlobalParameter`` must already exist
+        on a Force of the System *before* the engine (and its Context pool) is built.
+        """
+        with self._lock:
+            for name, value in params.items():
+                self._global_params[str(name)] = float(value)
+
+    def run_until(
+        self,
+        handle: Handle,
+        max_steps: int,
+        stop_fn,
+        *,
+        check_every: int = 10,
+        randomize_velocities: bool = False,
+        seed: int,
+        device: Optional[int] = None,
+        save_subframes: bool = False,
+        subframe_stride: Optional[int] = None,
+    ) -> "tuple[Handle, int, bool, Optional[np.ndarray]]":
+        """Propagate ``handle`` in chunks of ``check_every`` steps until
+        ``stop_fn(coords)`` fires or ``max_steps`` is reached.
+
+        ``stop_fn`` receives the chunk-end positions as an ``(n_atoms, 3)`` array in
+        Å and returns a truthy value to stop. It is evaluated after each chunk (not
+        at step 0). Returns ``(new_handle, steps_run, stopped, subframes)``: the
+        handle holds the State (positions and velocities) at the chunk where the
+        check fired (or at ``max_steps``), ``steps_run`` is a multiple of
+        ``check_every`` unless ``max_steps`` cut the last chunk short, and
+        ``subframes`` is ``None`` unless ``save_subframes`` (then the Å positions
+        after every ``subframe_stride`` steps, default ``check_every``, plus the
+        final state). Pooling, seeding and pending global parameters are exactly as
+        in :meth:`run_segment`.
+        """
+        assert isinstance(handle, int)
+        check_every = max(1, int(check_every))
+        stride = check_every if subframe_stride is None else max(1, int(subframe_stride))
+        max_steps = int(max_steps)
+        with self._lock:
+            state = self._cache[handle]
+        pool = self._pools.get(device, self._pool)
+        ctx = pool.get()
+        done = 0
+        try:
+            integrator = self._prepare_context(ctx, state, seed, randomize_velocities)
+            stopped = False
+            subframes: list[np.ndarray] = []
+            since_frame = 0
+            while done < max_steps:
+                chunk = min(check_every, max_steps - done)
+                integrator.step(chunk)
+                done += chunk
+                since_frame += chunk
+                pos = ctx.getState(getPositions=True).getPositions(asNumpy=True).value_in_unit(unit.nanometer)
+                coords = np.asarray(pos, dtype=float) * NM_TO_ANG
+                stopped = bool(stop_fn(coords))
+                if save_subframes and (since_frame >= stride or stopped or done >= max_steps):
+                    subframes.append(coords.astype(np.float32))
+                    since_frame = 0
+                if stopped:
+                    break
+            new_state = ctx.getState(getPositions=True, getVelocities=True)
+        finally:
+            pool.put(ctx)
+            with self._lock:
+                self.steps_run += int(done)
+        return self._store(new_state), done, stopped, (np.array(subframes, dtype=np.float32) if save_subframes else None)
+
     def run_segment(
         self,
         handle: Handle,
@@ -361,12 +459,7 @@ class OpenMMEngine:
         pool = self._pools.get(device, self._pool)
         ctx = pool.get()
         try:
-            ctx.setState(state)
-            integrator = ctx.getIntegrator()
-            # Per-trial randomness comes from the seeded velocity draw only; the
-            # Context (and its thermostat RNG) is reused, never rebuilt.
-            if randomize_velocities:
-                ctx.setVelocitiesToTemperature(self.temperature, int(seed))
+            integrator = self._prepare_context(ctx, state, seed, randomize_velocities)
 
             if save_subframes:
                 subframes: list[np.ndarray] = []
