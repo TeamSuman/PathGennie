@@ -23,6 +23,7 @@ from typing import Dict, Optional
 
 import numpy as np
 
+from .box import frame_coords
 from .engine import Engine, Handle
 from .parallel import ParallelExecutor, SerialExecutor
 from .progress import ProgressVariable
@@ -62,7 +63,7 @@ def run_probe(
     seeds = [int(rng.integers(1, 2_147_483_647)) for _ in range(n_trials)]
     cont_seeds = [int(rng.integers(1, 2_147_483_647)) for _ in range(n_trials)]
 
-    anchor_coords = np.asarray(engine.get_coords(anchor), dtype=float)
+    anchor_coords = frame_coords(engine, anchor)        # carries the periodic box; subframes below have none
     anchor_cv = np.asarray(progress.project(anchor_coords, cycle=0), dtype=float)
     anchor_metric = float(progress.metric(anchor_cv))
 

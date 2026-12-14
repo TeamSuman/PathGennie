@@ -126,7 +126,7 @@ def suggest_tau1(engine: Engine, handle: Handle, x_fn: Callable[[np.ndarray], np
     ``n_traj * n_points * max_steps / 2`` force calls; the trajectories are discarded.
     """
     rng = np.random.default_rng(seed)
-    x0 = np.asarray(x_fn(engine.get_coords(handle)), dtype=float).ravel()
+    x0 = np.asarray(call_with_box(x_fn, frame_coords(engine, handle)), dtype=float).ravel()
     lengths = np.unique(np.maximum(1, np.round(np.linspace(1, max_steps, n_points)).astype(int)))
     rms = []
     for n in lengths:
@@ -134,7 +134,7 @@ def suggest_tau1(engine: Engine, handle: Handle, x_fn: Callable[[np.ndarray], np
         for _ in range(n_traj):
             h = engine.clone_anchor(handle)
             t = engine.run_segment(h, int(n), randomize_velocities=True, seed=int(rng.integers(1, 2_147_483_647)))
-            d2.append(float(np.sum((np.asarray(x_fn(engine.get_coords(t)), dtype=float).ravel() - x0) ** 2)))
+            d2.append(float(np.sum((np.asarray(call_with_box(x_fn, frame_coords(engine, t)), dtype=float).ravel() - x0) ** 2)))
             if t != h:
                 engine.release(h)
             engine.release(t)
@@ -246,7 +246,7 @@ class RRT:
     def add_node(self, handle: Handle, parent: Optional[int]) -> Node:
         coords = frame_coords(self.engine, handle)
         cv = self._cv_of(coords)
-        x = cv if self.x_fn is None else np.asarray(self.x_fn(coords), dtype=float).ravel()
+        x = cv if self.x_fn is None else np.asarray(call_with_box(self.x_fn, coords), dtype=float).ravel()
         node = Node(id=len(self.nodes), handle=handle, cv=cv, parent=parent, x=x,
                     coords=np.array(coords, dtype=float) if self.keep_coords else None)
         self._store(node)
@@ -330,7 +330,7 @@ class RRT:
 
         if self.min_node_dist > 0.0:
             coords = frame_coords(self.engine, runner)
-            x = self._cv_of(coords) if self.x_fn is None else np.asarray(self.x_fn(coords), dtype=float).ravel()
+            x = self._cv_of(coords) if self.x_fn is None else np.asarray(call_with_box(self.x_fn, coords), dtype=float).ravel()
             d = np.linalg.norm(self.xs() - x, axis=1)
             j = int(d.argmin())
             if d[j] < self.min_node_dist:
@@ -454,7 +454,7 @@ def rrt_connect(
     says so.  ``connect_tol=None`` measures the tolerance as the median displacement of the first ``tol_samples``
     extensions; no join is accepted before that, and the nodes stored until then are tested once it is known (as are
     the two roots when ``connect_tol`` is given).  With ``energy_fn(coords)`` the energy on the line between the two
-    structures (``interp_fn``, default linear; :func:`kabsch_line` for molecules; ``n_interp`` energies, counted as
+    structures, without a periodic box (``interp_fn``, default linear; :func:`kabsch_line` for molecules; ``n_interp`` energies, counted as
     force calls) must not rise more than ``join_barrier`` above the higher end; refused pairs are remembered.
 
     ``target_mode`` and ``partner_bias`` choose how explore targets are drawn (:meth:`RRT.pick`).  With a

@@ -113,6 +113,22 @@ boundary, so the swarm segments (`ThreadPoolExecutor` tasks) and the tau2 run of
 current cycle in flight must **finish first**; choose a grace window longer than one
 cycle plus the final writes.
 
+### Selection rule of the parallel scheme: `selection`
+
+```yaml
+pathgennie:
+  selection: first_accept      # softmax (default) | first_accept
+  accept_batch: 12             # first_accept: samplers run at a time (0 = all max_trial at once)
+  runner_velocities: continue  # continue (default) | fresh: redraw the velocities of the tau2 runner
+  trial_log: trials.jsonl      # one JSON line per cycle; appended to, also on a fresh run
+```
+
+`first_accept` takes the samplers in index order and extends the first that beats the anchor; if none of
+`max_trial` does, one unbiased `tau1 + tau2` segment from the anchor is the candidate. It is close in purpose to
+`scheme: serial` below, which compares with the record (or the anchor), has `max_try` and censoring, and derives its
+seeds per probe. `selection: first_accept` cannot be combined with `scheme: serial`. A selection memory
+(`PathGennieDriver(memory=...)`) is available from Python only.
+
 ### Trial scheme: `parallel` or `serial`
 
 `parallel` (the default, unchanged) runs `max_trial` samplers per cycle and draws

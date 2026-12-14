@@ -16,6 +16,11 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - RRT and RRT-Connect pass each frame's periodic box to `cv_fn` (as `main` did for the old RRT).
 - Amber front end: metrics are written before the trajectory, both atomically.
 - Seeded OpenMM trajectories differ from earlier `qmmm` runs (context seed derivation of PR 15).
+- Fixed against `qmmm`: the subframe replay used the index among the surviving trials as the seed index, so a
+  cycle with a quarantined trial replayed the wrong sampler; it now uses the sampler's own index.
+- `selection`, `accept_batch`, `runner_velocities` and `trial_log` are declared in the config and read by all three
+  front ends (before: Amber only; elsewhere they were silently ignored). Selection memory, RRT join space (`x_fn`)
+  and the probe receive the frame's periodic box.
 - Tests: `tests/test_driver_merged_features.py`.
 
 ### Added

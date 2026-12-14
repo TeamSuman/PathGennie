@@ -19,7 +19,7 @@ import numpy as np
 from pathgennie.core.box import FrameCoords, call_with_box
 from pathgennie.core.cyclelog import build_cycle_logger
 from pathgennie.core.stopsignal import run_with_stop_signal, stop_on_signal
-from pathgennie.core.driver import PathGennieDriver, output_options, scheme_options
+from pathgennie.core.driver import PathGennieDriver, output_options, scheme_options, selection_options
 from pathgennie.core.parallel import ThreadDevicePool
 from pathgennie.core.progress import DEFAULT_ESCAPE_METRIC, EscapeMetric, TargetMetric
 from pathgennie.core.strategy import resolve_profile
@@ -257,9 +257,7 @@ def _run(case_dir: Path | str, config_name: str, stop, stack) -> None:
         save_subframes=pg_cfg.get("save_subframes", False),
         subframe_stride=pg_cfg.get("subframe_stride", 1),
         checkpoint_freq=pg_cfg.get("checkpoint_freq", 0),
-        selection=pg_cfg.get("selection", "softmax"),
-        accept_batch=int(pg_cfg.get("accept_batch", 0)),
-        trial_log=pg_cfg.get("trial_log"),
+        **selection_options(pg_cfg),
         **scheme_options(pg_cfg),
         **output_options(
             pg_cfg, restart_path=restart_path, stop_event=stop.event,

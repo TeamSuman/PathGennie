@@ -77,7 +77,7 @@ from .parallel import ParallelExecutor, SerialExecutor
 from .progress import ProgressVariable
 from .selection import selection_probs
 
-__all__ = ["PathGennieDriver", "TrialResult", "scheme_options", "output_options"]
+__all__ = ["PathGennieDriver", "TrialResult", "scheme_options", "selection_options", "output_options"]
 
 
 def scheme_options(pg_cfg: dict) -> dict:
@@ -109,6 +109,20 @@ def scheme_options(pg_cfg: dict) -> dict:
             min_gain=float(ser.get("min_gain", 0.0)),
         )
     return opts
+
+
+def selection_options(pg_cfg: dict) -> dict:
+    """Driver keyword arguments for the selection rule of the parallel scheme, from the ``pathgennie:`` block.
+
+    ::
+
+        selection: first_accept     # softmax (default) | first_accept
+        accept_batch: 12            # first_accept: samplers run at a time (0 = all max_trial)
+        runner_velocities: continue # continue (default) | fresh
+        trial_log: trials.jsonl     # one JSON line per cycle (appended to)
+    """
+    return dict(selection=pg_cfg.get("selection") or "softmax", accept_batch=int(pg_cfg.get("accept_batch") or 0),
+                runner_velocities=pg_cfg.get("runner_velocities") or "continue", trial_log=pg_cfg.get("trial_log"))
 
 
 def output_options(pg_cfg: dict, restart_path=None, flush_fn=None, stop_event=None) -> dict:
@@ -263,7 +277,9 @@ class PathGennieDriver:
         # trial_log: path of a JSON-lines file, one line per cycle with the metric of every sampler run, which
         # one was taken, and the metric after tau2. It gives acceptance, gain and the gain kept after relaxation
         # per cycle (phaseX/TUNING_STRATEGY.md, 18 Nov 2026). Appended to, so a resumed run continues the file.
-        # (cycle_logger is the newer, richer log; trial_log is kept for the existing analysis scripts.)
+        # (cycle_logger is the newer, richer log; trial_log is kept for the existing analysis scripts.) With
+        # scheme="serial" only the kept probes (the accepted one and the best) are listed in "trial_metrics",
+        # while "n_tried" counts every probe; "chosen" always indexes "trial_metrics".
         self.trial_log = str(trial_log) if trial_log else None
         # memory: optional SelectionMemory (core/memory.py, 28 Nov 2026). The softmax metric of a trial becomes
         # metric - weight * ln(1 + n), n = committed anchors in the trial end's cell; the start and every committed
@@ -734,13 +750,14 @@ class PathGennieDriver:
                         )
                         if tau2_handle != fb_clone:
                             self.engine.release(fb_clone)
+                            fb_clone = None                      # released: the except below must not do it again
                         tau2_coords = frame_coords(self.engine, tau2_handle)
                         tau2_cv, tau2_metric = self._evaluate(tau2_coords, cycle=cycle)
                         cand_handle, cand_coords, cand_cv, cand_metric = (
                             tau2_handle, tau2_coords, tau2_cv, tau2_metric,
                         )
                     except Exception as exc:  # noqa: BLE001 - one fallback, not the run
-                        for stray in (tau2_handle, fb_clone):
+                        for stray in ((tau2_handle,) if fb_clone is None or fb_clone == tau2_handle else (tau2_handle, fb_clone)):
                             if stray is not None:
                                 try:
                                     self.engine.release(stray)

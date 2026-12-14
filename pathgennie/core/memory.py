@@ -20,6 +20,8 @@ from typing import Callable, Dict, Sequence, Tuple, Union
 
 import numpy as np
 
+from .box import call_with_box
+
 __all__ = ["SelectionMemory"]
 
 
@@ -37,7 +39,10 @@ class SelectionMemory:
         self.total = 0
 
     def key(self, coords) -> Tuple[int, ...]:
-        f = np.atleast_1d(np.asarray(self.features(np.asarray(coords, dtype=float)), dtype=float)).ravel()
+        # features gets ``box=`` if it declares it and the coordinates carry one (pathgennie.core.box)
+        if not isinstance(coords, np.ndarray):
+            coords = np.asarray(coords, dtype=float)
+        f = np.atleast_1d(np.asarray(call_with_box(self.features, coords), dtype=float)).ravel()
         if self.cell.size not in (1, f.size):
             raise ValueError(f"cell has {self.cell.size} entries but the features have {f.size}")
         if not np.all(np.isfinite(f)):
