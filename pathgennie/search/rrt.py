@@ -75,6 +75,7 @@ class RRTResult:
     join_barrier: Optional[float] = None  # energy on the line between them above the higher end (if energy_fn)
     connect_tol: Optional[float] = None   # the tolerance used (measured if not given)
     rejected_joins: int = 0               # pairs within the tolerance that the energy test refused
+    n_diverged: int = 0                   # swarm trials and runners with a non-finite CV, x or coordinates (quarantined)
     trees: Optional[List[List[Node]]] = None
 
 
@@ -169,6 +170,7 @@ class RRT:
         partner_bias: float = 0.0,
         local_radius: float = 3.0,
         density_candidates: int = 32,
+        max_consecutive_diverged: Optional[int] = 10,
     ):
         self.engine = engine
         self.cv_fn = cv_fn
@@ -200,6 +202,10 @@ class RRT:
         self.partner_bias = float(partner_bias)
         self.local_radius = float(local_radius)
         self.density_candidates = int(density_candidates)
+        # Raise only if this many expansions in a row produce no finite node (None: never raise, just count).
+        self.max_consecutive_diverged = None if max_consecutive_diverged is None else int(max_consecutive_diverged)
+        self.n_diverged = 0           # swarm trials / runners quarantined for a non-finite CV, x or coordinates
+        self._diverged_streak = 0     # consecutive expansions that returned None
         self.cv_steps: List[float] = []  # parent -> child distance of each extension, in CV space
         self.nodes: List[Node] = []
         self.calls = 0                # force calls spent by this tree's extensions
@@ -243,10 +249,21 @@ class RRT:
             o.dmin[:m][better] = d[better]; o.amin[:m][better] = k
         self.nodes.append(node)
 
-    def add_node(self, handle: Handle, parent: Optional[int]) -> Node:
-        coords = frame_coords(self.engine, handle)
+    def _cv_x(self, coords) -> tuple:
+        """``(cv, x)`` of ``coords``; ``x`` is the CV itself without an ``x_fn``."""
         cv = self._cv_of(coords)
         x = cv if self.x_fn is None else np.asarray(call_with_box(self.x_fn, coords), dtype=float).ravel()
+        return cv, x
+
+    @staticmethod
+    def _finite(coords, *arrays) -> bool:
+        return bool(np.isfinite(np.asarray(coords, dtype=float)).all() and all(np.isfinite(a).all() for a in arrays))
+
+    def add_node(self, handle: Handle, parent: Optional[int], *, _measured: Optional[tuple] = None) -> Node:
+        coords, cv, x = _measured if _measured is not None else (None, None, None)
+        if _measured is None:
+            coords = frame_coords(self.engine, handle)
+            cv, x = self._cv_x(coords)
         node = Node(id=len(self.nodes), handle=handle, cv=cv, parent=parent, x=x,
                     coords=np.array(coords, dtype=float) if self.keep_coords else None)
         self._store(node)
@@ -290,20 +307,30 @@ class RRT:
         return self.nodes[int(d.argmin())]
 
     # -- expansion -----------------------------------------------------------
-    def extend(self, node: Node, q_rand: np.ndarray) -> Node:
+    def extend(self, node: Node, q_rand: np.ndarray) -> Optional[Node]:
         """Grow one new node from ``node`` toward ``q_rand`` via a swarm + runner.
 
         With ``min_node_dist`` > 0 a result that lands within that distance (join space) of an existing node of
         this tree is not stored; the existing node is returned instead.
+
+        Returns ``None`` when the expansion produced no usable node because every swarm trial or the tau2 runner
+        had a non-finite CV, join-space vector or coordinates.  Those are released and counted in ``n_diverged``
+        (nothing non-finite is ever stored or enters the nearest-neighbour arrays); the force calls they cost
+        are still counted.  After ``max_consecutive_diverged`` such expansions in a row a ``RuntimeError`` is
+        raised (``None`` disables that), so a systematically broken engine or CV does not run silently to the budget.
         """
         q_rand = np.asarray(q_rand, dtype=float)
         seg_seeds = [self._seed() for _ in range(self.n_expand)]
 
         def worker(seg_seed, device):
             handle = self.engine.clone_anchor(node.handle)
-            seg = self.engine.run_segment(
-                handle, self.tau1, randomize_velocities=True, seed=seg_seed, device=device
-            )
+            try:
+                seg = self.engine.run_segment(
+                    handle, self.tau1, randomize_velocities=True, seed=seg_seed, device=device
+                )
+            except BaseException:
+                self.engine.release(handle)
+                raise
             # Release the cloned-anchor input; the segment output (seg) is a new
             # handle. Without this every expansion leaks one clone (a scratch
             # restart file / engine-cache entry), filling scratch on long searches.
@@ -311,40 +338,82 @@ class RRT:
                 self.engine.release(handle)
             return seg
 
-        trials = self.executor.map(worker, seg_seeds)
-        cvs = [self._cv(t) for t in trials]
-        metrics = np.array([-np.linalg.norm(cv - q_rand) for cv in cvs], dtype=float)
-        chosen_idx = softmax_select(metrics, self.sigma, self.rng)
-        chosen = trials[chosen_idx]
-        for j, t in enumerate(trials):
-            if j != chosen_idx:
-                self.engine.release(t)
+        trials = list(self.executor.map(worker, seg_seeds))
+        live = list(trials)       # handles still owned here; each is released exactly once
 
-        runner = self.engine.run_segment(
-            chosen, self.tau2, randomize_velocities=False,
-            seed=self._seed(), device=self.executor.devices[0],
-        )
-        if runner is not chosen:
-            self.engine.release(chosen)
-        self.calls += self.n_expand * self.tau1 + self.tau2
+        def drop(h):
+            for k, g in enumerate(live):
+                if g is h:                    # identity, not ==: handles may be arrays
+                    del live[k]
+                    self.engine.release(h)
+                    return
+
+        try:
+            cvs = [self._cv(t) for t in trials]
+            ok = [j for j, cv in enumerate(cvs) if np.isfinite(cv).all()]
+            self.n_diverged += len(trials) - len(ok)
+            for j, t in enumerate(trials):
+                if j not in ok:
+                    drop(t)
+            self.calls += self.n_expand * self.tau1 + self.tau2      # spent whether or not anything survives
+            if not ok:
+                return self._diverged()
+            metrics = np.array([-np.linalg.norm(cvs[j] - q_rand) for j in ok], dtype=float)
+            chosen = trials[ok[softmax_select(metrics, self.sigma, self.rng)]]
+            for j in ok:
+                if trials[j] is not chosen:
+                    drop(trials[j])
+
+            runner = self.engine.run_segment(
+                chosen, self.tau2, randomize_velocities=False,
+                seed=self._seed(), device=self.executor.devices[0],
+            )
+            if runner is not chosen:
+                drop(chosen)
+            else:
+                live[:] = [g for g in live if g is not chosen]   # the runner is the chosen handle itself
+        except BaseException:
+            for h in list(live):
+                drop(h)
+            raise
+
+        try:
+            coords = frame_coords(self.engine, runner)
+            cv, x = self._cv_x(coords)
+        except BaseException:
+            self.engine.release(runner)
+            raise
+        if not self._finite(coords, cv, x):
+            self.n_diverged += 1
+            self.engine.release(runner)
+            return self._diverged()
+        self._diverged_streak = 0
 
         if self.min_node_dist > 0.0:
-            coords = frame_coords(self.engine, runner)
-            x = self._cv_of(coords) if self.x_fn is None else np.asarray(call_with_box(self.x_fn, coords), dtype=float).ravel()
             d = np.linalg.norm(self.xs() - x, axis=1)
             j = int(d.argmin())
             if d[j] < self.min_node_dist:
                 self.engine.release(runner)
                 self.steps.append(float(np.linalg.norm(x - node.x)))
                 return self.nodes[j]
-        new = self.add_node(runner, node.id)
+        new = self.add_node(runner, node.id, _measured=(coords, cv, x))
         self.steps.append(float(np.linalg.norm(new.x - node.x)))
         self.cv_steps.append(float(np.linalg.norm(new.cv - node.cv)))
         return new
 
+    def _diverged(self) -> None:
+        self._diverged_streak += 1
+        n = self.max_consecutive_diverged
+        if n is not None and self._diverged_streak >= n:
+            raise RuntimeError(
+                f"{self._diverged_streak} consecutive RRT expansions produced a non-finite CV, join-space vector or "
+                f"coordinates ({self.n_diverged} trials/runners quarantined in total); the engine or cv_fn is "
+                "diverging systematically.  Pass max_consecutive_diverged=None to keep going.")
+        return None
+
     def connect(self, node: Node, q_target: np.ndarray, *, tol: float,
                 max_steps: int = 25, patience: int = 1,
-                stop: Optional[Callable[[Node], bool]] = None) -> tuple["Node", bool]:
+                stop: Optional[Callable[[Optional[Node]], bool]] = None) -> tuple["Node", bool]:
         """The RRT-Connect CONNECT operator: extend repeatedly toward ``q_target`` until it is reached, progress
         stalls, or ``stop(new_node)`` returns True (used by ``rrt_connect`` for the join test and the budget).
 
@@ -361,6 +430,13 @@ class RRT:
         stalled = 0
         for _ in range(max_steps):
             nxt = self.extend(best, q_target)
+            if nxt is None:                      # diverged expansion: a stall, but the budget check still runs
+                stalled += 1
+                if stop is not None and stop(None):
+                    return best, False
+                if stalled >= patience:
+                    break
+                continue
             d_new = float(np.linalg.norm(nxt.cv - q_target))
             if d_new < d_best - 1e-9:
                 best, d_best, stalled = nxt, d_new, 0
@@ -401,13 +477,15 @@ class RRT:
                 break
             node, q = self.pick(goal)
             new = self.extend(node, q)
+            if new is None:
+                continue
             if goal is not None and np.linalg.norm(new.cv - goal) <= goal_tol:
-                return RRTResult(True, self.path_to(new), len(self.nodes), new, calls=self.calls)
+                return RRTResult(True, self.path_to(new), len(self.nodes), new, calls=self.calls, n_diverged=self.n_diverged)
 
         if goal is not None:
             best = self.nodes[int(np.linalg.norm(self.cvs() - goal, axis=1).argmin())]
-            return RRTResult(False, self.path_to(best), len(self.nodes), best, calls=self.calls)
-        return RRTResult(False, [], len(self.nodes), None, calls=self.calls)
+            return RRTResult(False, self.path_to(best), len(self.nodes), best, calls=self.calls, n_diverged=self.n_diverged)
+        return RRTResult(False, [], len(self.nodes), None, calls=self.calls, n_diverged=self.n_diverged)
 
 
 def rrt_connect(
@@ -440,6 +518,7 @@ def rrt_connect(
     target_mode: str = "box",
     partner_bias: float = 0.0,
     local_radius: float = 3.0,
+    max_consecutive_diverged: Optional[int] = 10,
 ) -> RRTResult:
     """Bidirectional RRT-Connect between two configurations.
 
@@ -475,7 +554,8 @@ def rrt_connect(
     ss = np.random.SeedSequence(seed).spawn(2)
     kw = dict(lower=lower, upper=upper, tau1=tau1, tau2=tau2, n_expand=n_expand, sigma=sigma, goal_bias=0.0,
               executor=executor, x_fn=x_fn, min_node_dist=min_node_dist, keep_coords=energy_fn is not None,
-              target_mode=target_mode, partner_bias=partner_bias, local_radius=local_radius)
+              target_mode=target_mode, partner_bias=partner_bias, local_radius=local_radius,
+              max_consecutive_diverged=max_consecutive_diverged)
     tree_a = RRT(engine, cv_fn, seed=ss[0], **kw)
     tree_b = RRT(engine, cv_fn, seed=ss[1], **kw)
     tree_a.other, tree_b.other = tree_b, tree_a
@@ -520,7 +600,7 @@ def rrt_connect(
 
     def result(success: bool) -> RRTResult:
         base = dict(tree_size=len(tree_a.nodes) + len(tree_b.nodes), calls=calls(), connect_tol=state["tol"],
-                    rejected_joins=len(state["rejected"]), trees=[tree_a.nodes, tree_b.nodes])
+                    rejected_joins=len(state["rejected"]), n_diverged=tree_a.n_diverged + tree_b.n_diverged, trees=[tree_a.nodes, tree_b.nodes])
         if not success:
             return RRTResult(False, [], **base)
         tree, new, hit, gap, barrier = state["found"]
@@ -550,15 +630,16 @@ def rrt_connect(
         it += 1
         node, q = a.pick()
         a_new = a.extend(node, q)
-        if try_join(a, a_new):
-            return result(True)
-        if not state.get("scanned") and tolerance() is not None and scan_existing():
-            return result(True)
+        if a_new is not None:
+            if try_join(a, a_new):
+                return result(True)
+            if not state.get("scanned") and tolerance() is not None and scan_existing():
+                return result(True)
 
         # A short CONNECT of the other tree toward the new node: from the best node, patience 1 by default.
-        if connect_max_steps > 0 and not spent():
+        if a_new is not None and connect_max_steps > 0 and not spent():
             b.connect(b.nearest(a_new.cv), a_new.cv, tol=0.0, max_steps=connect_max_steps, patience=connect_patience,
-                      stop=lambda n: try_join(b, n) or spent())
+                      stop=lambda n: (n is not None and try_join(b, n)) or spent())
             if state["found"] is not None:
                 return result(True)
 

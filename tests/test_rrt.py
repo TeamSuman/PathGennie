@@ -253,3 +253,145 @@ def test_rrt_connect_links_with_partner_and_local_targets():
     start, goal = _ends(engine)
     r = rrt_connect(engine, _xy, start, goal, x_fn=_xy, target_mode="local", partner_bias=0.5, executor=SerialExecutor(), seed=2, max_calls=300_000, **BOX)
     assert r.success
+
+
+# ---- non-finite CV quarantine (spec: 541ea30, re-implemented on the reworked RRT) ---------------------------------
+def _nan_rrt(cv_fn, n_expand=4, **kw):
+    engine = ToyLangevinEngine(dt=0.005, kT=1.0)
+    start = engine.create_state(BASIN_A)
+    rrt = RRT(engine, cv_fn, tau1=4, tau2=2, n_expand=n_expand, executor=SerialExecutor(), seed=0, **BOX, **kw)
+    return rrt, start, engine
+
+
+def _flaky(bad_calls):
+    state = {"n": 0}
+
+    def cv(coords):
+        state["n"] += 1
+        return np.array([np.nan, np.nan]) if state["n"] in bad_calls else np.array([coords[0, 0], coords[0, 1]])
+    return cv
+
+
+def test_extend_quarantines_a_nonfinite_swarm_trial_and_counts_it():
+    rrt, start, engine = _nan_rrt(_flaky({2}))          # call 1 = root, call 2 = first swarm trial
+    result = rrt.build(start, max_iter=1, goal_tol=0.5)
+    assert result.n_diverged == 1 and result.tree_size == 2
+    assert all(np.isfinite(n.cv).all() for n in rrt.nodes)
+    assert len(engine._cache) == 3                       # start, root clone, the new node: nothing leaked
+
+
+def test_all_diverged_swarm_returns_none_counts_calls_and_the_search_continues():
+    # calls 2-5 are the whole swarm of the first expansion; everything later is finite
+    rrt, start, engine = _nan_rrt(_flaky({2, 3, 4, 5}))
+    result = rrt.build(start, max_iter=3, goal_tol=0.5)
+    assert result.n_diverged == 4
+    assert result.tree_size == 3                         # root + the 2 later expansions
+    assert result.calls == 3 * (4 * 4 + 2)               # the diverged expansion's force calls are counted
+    assert len(engine._cache) == 4                       # start + root clone + 2 nodes: nothing leaked
+    rrt2, start2, _ = _nan_rrt(_flaky(set(range(2, 6))))
+    assert rrt2.extend(rrt2.add_node(rrt2.engine.clone_anchor(start2), None), np.zeros(2)) is None
+
+
+def test_extend_raises_only_after_n_consecutive_all_diverged_expansions():
+    state = {"bad": False}
+
+    def cv(coords):
+        return np.array([np.nan, np.nan]) if state["bad"] else _xy(coords)
+
+    rrt, start, _ = _nan_rrt(cv, max_consecutive_diverged=3)
+    root = rrt.add_node(rrt.engine.clone_anchor(start), None)
+    state["bad"] = True
+    assert rrt.extend(root, np.zeros(2)) is None and rrt.extend(root, np.zeros(2)) is None
+    with pytest.raises(RuntimeError, match="consecutive"):
+        rrt.extend(root, np.zeros(2))
+    # a good expansion resets the streak; max_consecutive_diverged=None never raises
+    rrt2, start2, _ = _nan_rrt(cv, max_consecutive_diverged=None)
+    root2 = rrt2.add_node(rrt2.engine.clone_anchor(start2), None)
+    assert all(rrt2.extend(root2, np.zeros(2)) is None for _ in range(30))
+
+
+def test_diverged_runner_is_quarantined_and_not_stored():
+    rrt, start, engine = _nan_rrt(_flaky({6}))           # call 6 = the tau2 runner
+    result = rrt.build(start, max_iter=1, goal_tol=0.5)
+    assert result.n_diverged == 1 and result.tree_size == 1
+    assert len(engine._cache) == 2                       # start + root clone; the runner and swarm were released
+
+
+def test_nonfinite_x_or_coordinates_never_reach_the_nearest_neighbour_arrays():
+    state = {"n": 0}
+
+    def x_fn(coords):
+        state["n"] += 1
+        return np.array([np.nan]) if state["n"] == 2 else np.array([coords[0, 0]])      # 2nd = first runner
+
+    rrt, start, engine = _nan_rrt(_xy, x_fn=x_fn)
+    rrt.build(start, max_iter=4, goal_tol=0.5)
+    assert rrt.n_diverged == 1
+    assert np.isfinite(rrt.cvs()).all() and np.isfinite(rrt.xs()).all()
+    assert len(rrt.steps) == len(rrt.nodes) - 1 == len(rrt.cv_steps)    # no step recorded for the diverged one
+
+    class NaNCoords(ToyLangevinEngine):
+        poison = False
+
+        def get_coords(self, handle):
+            c = super().get_coords(handle)
+            return c * np.nan if self.poison and handle > 3 else c
+
+    eng = NaNCoords(dt=0.005, kT=1.0)
+    rrt = RRT(eng, _xy, tau1=4, tau2=2, n_expand=1, executor=SerialExecutor(), seed=0, min_node_dist=0.01,
+              max_consecutive_diverged=None, **BOX)
+    root = rrt.add_node(eng.clone_anchor(eng.create_state(BASIN_A)), None)
+    eng.poison = True
+    for _ in range(4):
+        assert rrt.extend(root, np.zeros(2)) is None
+    assert len(rrt.nodes) == 1 and np.isfinite(rrt.cvs()).all() and np.isfinite(rrt.xs()).all()
+    assert not np.isnan(rrt.dmin).any()
+
+
+def test_engine_failure_releases_sibling_trial_handles():
+    class Boom(ToyLangevinEngine):
+        def run_segment(self, handle, n_steps, **kw):
+            if kw.get("randomize_velocities") is False:
+                raise OSError("engine died")
+            return super().run_segment(handle, n_steps, **kw)
+
+    eng = Boom(dt=0.005, kT=1.0)
+    rrt = RRT(eng, _xy, tau1=4, tau2=2, n_expand=4, executor=SerialExecutor(), seed=0, **BOX)
+    rrt.add_node(eng.clone_anchor(eng.create_state(BASIN_A)), None)
+    with pytest.raises(OSError):
+        rrt.extend(rrt.nodes[0], np.zeros(2))
+    assert len(eng._cache) == 2                           # start + root only
+
+    def bad_cv(coords):
+        if bad_cv.armed:
+            raise ValueError("cv failed")
+        return _xy(coords)
+    bad_cv.armed = False
+    eng = ToyLangevinEngine(dt=0.005, kT=1.0)
+    rrt = RRT(eng, bad_cv, tau1=4, tau2=2, n_expand=4, executor=SerialExecutor(), seed=0, **BOX)
+    rrt.add_node(eng.clone_anchor(eng.create_state(BASIN_A)), None)
+    bad_cv.armed = True
+    with pytest.raises(ValueError):
+        rrt.extend(rrt.nodes[0], np.zeros(2))
+    assert len(eng._cache) == 2
+
+
+def test_rrt_connect_survives_a_diverged_runner_and_reports_it():
+    engine = ToyLangevinEngine(dt=0.005, kT=1.0)
+    result = rrt_connect(
+        engine, _flaky({7}), engine.create_state(BASIN_A), engine.create_state(BASIN_B), x_fn=None,
+        lower=[-2.0, -2.0], upper=[2.0, 2.0], tau1=4, tau2=2, n_expand=4,
+        executor=SerialExecutor(), seed=0, max_iter=3, connect_tol=0.01,
+    )
+    assert result.n_diverged == 1
+    assert all(np.isfinite(n.cv).all() for t in result.trees for n in t)
+
+
+def test_rrt_connect_with_an_all_diverged_swarm_stalls_and_still_stops_at_the_budget():
+    engine = ToyLangevinEngine(dt=0.005, kT=1.0)
+    result = rrt_connect(
+        engine, _flaky(set(range(3, 11))), engine.create_state(BASIN_A), engine.create_state(BASIN_B), x_fn=_xy,
+        lower=[-2.0, -2.0], upper=[2.0, 2.0], tau1=4, tau2=2, n_expand=4,
+        executor=SerialExecutor(), seed=0, max_calls=100, connect_tol=0.01,
+    )
+    assert result.n_diverged >= 8 and not result.success and result.calls >= 100
