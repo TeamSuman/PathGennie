@@ -387,3 +387,16 @@ def test_restart_box_overrides_a_stale_triclinic_prmtop_box(tmp_path):
     _apply_restart_box(info, np.array([50.0, 51.0, 52.0, 90.0, 90.0, 90.0]))
     assert info["box_vectors"] is None
     np.testing.assert_allclose(unitcell_dimensions(info)[:3], [50, 51, 52])
+
+
+def test_prmtop_pointers_parsed_as_fixed_width_fields(tmp_path):
+    """POINTERS is 10I8: an 8-digit value fuses with its neighbour under whitespace splitting and shifts IFBOX."""
+    path = _prmtop_with_box(tmp_path, [109.4712190, 60.0, 60.0, 60.0], ifbox=2)
+    lines = path.read_text().splitlines()
+    j = next(k for k, l in enumerate(lines) if l.strip() == "%FLAG POINTERS")
+    row = [lines[j + 2][i:i + 8] for i in range(0, 80, 8)]
+    row[9] = f"{12345678:8d}"                            # NNB (10th value) at full width touches the next field
+    lines[j + 2] = "".join(row)
+    path.write_text("\n".join(lines) + "\n")
+    info = parse_prmtop(path)
+    assert info["box_vectors"] is not None              # IFBOX 2 still found -> 109.47 cell kept

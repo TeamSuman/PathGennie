@@ -265,6 +265,7 @@ class RRT:
             coords = frame_coords(self.engine, handle)
             cv, x = self._cv_x(coords)
         if parent is None and not self._finite(coords, cv, x):
+            self.engine.release(handle)
             raise ValueError("non-finite CV or coordinates at a tree root; check the start/goal structure and cv_fn")
         node = Node(id=len(self.nodes), handle=handle, cv=cv, parent=parent, x=x,
                     coords=np.array(coords, dtype=float) if self.keep_coords else None)
@@ -567,8 +568,12 @@ def rrt_connect(
     tree_a = RRT(engine, cv_fn, seed=ss[0], **kw)
     tree_b = RRT(engine, cv_fn, seed=ss[1], **kw)
     tree_a.other, tree_b.other = tree_b, tree_a
-    tree_a.add_node(engine.clone_anchor(start_handle), None)
-    tree_b.add_node(engine.clone_anchor(goal_handle), None)
+    root_a = tree_a.add_node(engine.clone_anchor(start_handle), None)
+    try:
+        tree_b.add_node(engine.clone_anchor(goal_handle), None)
+    except ValueError:
+        engine.release(root_a.handle)   # the start root is already owned by tree_a; don't leak it
+        raise
 
     state = dict(tol=connect_tol, extra=0, rejected=set(), found=None)
 

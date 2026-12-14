@@ -199,8 +199,11 @@ def parse_prmtop(path: str | Path) -> dict[str, object]:
     box_lengths = None
     box_vectors = None
     try:
-        ifbox = int(read_prmtop_flag(path, "POINTERS") and
-                    "".join(read_prmtop_flag(path, "POINTERS")).split()[27])
+        # POINTERS is fixed-width 10I8: slice 8-character fields so a full-width value (e.g. NNB >= 10**7)
+        # cannot fuse with its neighbour and shift the index.  IFBOX is the 28th value.
+        pointer_fields = [ln[i:i + 8] for ln in read_prmtop_flag(path, "POINTERS")
+                          for i in range(0, len(ln.rstrip()), 8)]
+        ifbox = int(pointer_fields[27])
     except (KeyError, IndexError, ValueError):
         ifbox = None
     try:

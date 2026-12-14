@@ -403,3 +403,13 @@ def test_nonfinite_root_raises_value_error():
     rrt, start, _ = _nan_rrt(_flaky({1}))                # call 1 = the root measurement
     with pytest.raises(ValueError, match="non-finite"):
         rrt.add_node(rrt.engine.clone_anchor(start), None)
+    assert len(rrt.engine._cache) == 1                   # only the caller's start; the root clone was released
+
+
+def test_rrt_connect_nonfinite_goal_root_releases_the_start_root():
+    engine = ToyLangevinEngine(dt=0.005, kT=1.0)
+    start, goal = engine.create_state(BASIN_A), engine.create_state(BASIN_B)
+    with pytest.raises(ValueError, match="non-finite"):
+        rrt_connect(engine, _flaky({2}), start, goal, tau1=4, tau2=2, n_expand=4, executor=SerialExecutor(),
+                    seed=0, max_calls=200, **BOX)
+    assert len(engine._cache) == 2                       # start + goal only; neither root clone leaked
