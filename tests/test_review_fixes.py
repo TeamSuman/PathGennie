@@ -54,9 +54,11 @@ def fake_amber(monkeypatch):
 
 
 def _final_positions(pgo, seed):
+    # CPU, not Reference: in OpenMM 8.2 the Reference platform's Langevin random
+    # stream is process-global, so this check failed depending on test order.
     sim = pgo.build_simulation(
         Path("x.prmtop"), Path("x.inpcrd"), temperature=300.0, timestep_ps=0.002,
-        friction_per_ps=1.0, platform_name="Reference", seed=seed)
+        friction_per_ps=1.0, platform_name="CPU", seed=seed)
     sim.context.setVelocitiesToTemperature(300.0, 5)
     sim.step(20)
     return sim.context.getState(getPositions=True).getPositions(asNumpy=True)._value
