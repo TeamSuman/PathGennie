@@ -14,7 +14,7 @@ Comput. 2025.
 
 from __future__ import annotations
 
-from typing import Callable, Dict, Optional
+from typing import Callable, Dict, Optional, Sequence
 
 import numpy as np
 # --- optional-backend guard -------------------------------------------------
@@ -37,6 +37,7 @@ except ImportError as _exc:  # pragma: no cover - exercised via the guard test
 from openmm.app import Simulation
 
 from pathgennie.core.driver import PathGennieDriver
+from pathgennie.core.box import call_with_box, frame_coords
 from pathgennie.core.parallel import SerialExecutor, ThreadDevicePool
 from pathgennie.core.progress import DEFAULT_ESCAPE_METRIC, EscapeMetric, TargetMetric
 
@@ -62,10 +63,16 @@ class PathGennieMD:
         seed: Optional[int] = None,
         workers_per_device=1,
         device: Optional[int] = None,
+        devices: Optional[Sequence[int]] = None,
         save_subframes: bool = False,
         subframe_stride: int = 1,
         checkpoint_freq: int = 0,
+        driver_options: Optional[Dict] = None,
+        reproducible_md: Optional[bool] = None,
     ):
+        """``driver_options`` are passed on to :class:`PathGennieDriver` (trial
+        scheme -- see :func:`pathgennie.core.driver.scheme_options` -- and
+        ``cycle_logger``)."""
         if mode not in ("escape", "target"):
             raise ValueError("mode must be 'escape' or 'target'")
         if mode == "target" and target_projection is None:
@@ -86,8 +93,16 @@ class PathGennieMD:
         self.sigma = sigma
         self.seed = seed
         self.workers_per_device = workers_per_device
-        self.device = device
+        # Two or more devices: one Context pool per GPU, trials round-robined over
+        # them. One device (or none) is the single-card path.
+        self.devices = [int(d) for d in devices] if devices and len(devices) > 1 else None
+        self.device = int(devices[0]) if devices and len(devices) == 1 else device
         self.save_subframes = bool(save_subframes)
+        self.driver_options = dict(driver_options or {})
+        # None -> reproducible exactly when seeded (previous behaviour). False with a
+        # seed: the driver (selection, velocity seeds) is seeded but the pooled
+        # Contexts' Langevin noise streams are not.
+        self.reproducible_md = (seed is not None) if reproducible_md is None else bool(reproducible_md)
         self.subframe_stride = max(1, int(subframe_stride))
         self.checkpoint_freq = max(0, int(checkpoint_freq))
 
@@ -103,20 +118,28 @@ class PathGennieMD:
         collect_seeds: bool = False,
         checkpoint_path: Optional[str] = None,
         checkpoint_freq: Optional[int] = None,
+        restart_state=None,
     ):
-        # Single-GPU saturation: build a pool of concurrent Contexts sized from
+        # GPU saturation: a pool of concurrent Contexts per device, sized from
         # workers_per_device (an int, or "auto" -> cores capped by free GPU memory).
         n_workers = resolve_worker_count(self.workers_per_device, self.device)
         engine = OpenMMEngine(
             self.sim, self.temperature,
-            n_workers=n_workers, device=self.device, verbose=verbosity >= 1,
-            # A seeded case wants reproducibility, which on a stochastic integrator
-            # costs a Context reinitialise per segment. Unseeded runs skip it.
-            reproducible=self.seed is not None,
+            n_workers=n_workers, device=self.device, devices=self.devices,
+            verbose=verbosity >= 1,
+            # A seeded case seeds the thermostat of each pooled Context once, at
+            # construction; no Context is rebuilt per segment.
+            reproducible=self.reproducible_md,
+            seed=self.seed,
         )
         self.engine = engine  # exposed so a downstream stage can reuse it
-        initial_handle = engine.create_state(initial_pos)
-        start_cv = np.asarray(self.proj_fn(engine.get_coords(initial_handle), **self.proj_args))
+        if restart_state is not None:
+            # Chained run: positions, velocities and box exactly as the previous
+            # run's restart file recorded them (initial_pos is ignored).
+            initial_handle = engine.load_state(restart_state)
+        else:
+            initial_handle = engine.create_state(initial_pos)
+        start_cv = np.asarray(call_with_box(self.proj_fn, frame_coords(engine, initial_handle), **self.proj_args))
 
         if self.mode == "escape":
             progress = EscapeMetric(
@@ -132,24 +155,30 @@ class PathGennieMD:
         converge_args = self.converge_args
 
         def convergence(coords: np.ndarray) -> bool:
-            return bool(converge_fn(coords, **converge_args))
+            return bool(call_with_box(converge_fn, coords, **converge_args))
 
-        # One GPU, several concurrent walkers: a thread pool of engine.n_workers
-        # runs segments on the single card. Falls back to a plain serial path when
-        # only one Context could be built (no regression on tiny/CPU runs).
-        dev_list = [self.device] if self.device is not None else None
-        if engine.n_workers > 1:
+        # Several walkers per card: a thread pool with one slot per Context runs
+        # segments concurrently; with several devices, trial i goes to
+        # devices[i % n] and run_segment takes a Context from that device's pool.
+        # Falls back to a plain serial path when only one Context could be built
+        # (no regression on tiny/CPU runs).
+        if self.devices:
+            executor = ThreadDevicePool(devices=engine.devices,
+                                        workers_per_device=max(engine.workers_by_device.values()))
+        elif engine.n_workers > 1:
+            dev_list = [self.device] if self.device is not None else None
             executor = ThreadDevicePool(devices=dev_list, workers_per_device=engine.n_workers)
         else:
             executor = SerialExecutor(device=self.device)
         self.executor = executor  # exposed so a downstream stage can reuse the pool
-        driver = PathGennieDriver(
+        driver = self.driver = PathGennieDriver(  # kept so callers can read driver.stopped_early
             engine, progress, convergence,
             executor=executor,
             sigma=self.sigma, seed=self.seed, verbosity=verbosity,
             save_subframes=self.save_subframes,
             subframe_stride=self.subframe_stride,
             checkpoint_freq=self.checkpoint_freq if checkpoint_freq is None else checkpoint_freq,
+            **self.driver_options,
         )
         return driver.run(
             initial_handle,

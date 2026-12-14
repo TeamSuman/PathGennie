@@ -6,6 +6,18 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Merged (14 Dec 2026): the `qmmm` branch into `main`
+- The driver now carries both option sets. From `qmmm`: `selection="first_accept"` with `accept_batch`, `trial_log`,
+  `memory` (selection memory) and `runner_velocities`. From `main`: `scheme="serial"`, `cycle_logger`, `save_at`,
+  flushing, restart file and clean stop. `first_accept` and `memory` belong to `scheme="parallel"`; combining them
+  with `scheme="serial"` raises. `runner_velocities` applies to both schemes. A clean stop also writes the memory
+  side file. `first_accept` (fallback: one unbiased tau1 + tau2 segment) and the serial scheme (record threshold,
+  censoring) overlap in purpose and are both kept; unifying them is a follow-up.
+- RRT and RRT-Connect pass each frame's periodic box to `cv_fn` (as `main` did for the old RRT).
+- Amber front end: metrics are written before the trajectory, both atomically.
+- Seeded OpenMM trajectories differ from earlier `qmmm` runs (context seed derivation of PR 15).
+- Tests: `tests/test_driver_merged_features.py`.
+
 ### Added
 - **String refiners** (`pathrefinement/string.py`): `MeanForceString` (restrained-mean update, Rosta et al. 2011) and
   `SwarmString` (Pan, Sezer and Roux 2008) refine a path in CV space to the minimum free-energy path. Engine-agnostic
@@ -44,6 +56,111 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `max_calls` for expensive engines; `connect_tol` is a join-space tolerance tested on every node; `RRT.build` uses
   `RRT.pick`, so `target_mode` and `partner_bias` apply there too. **Results for a given seed differ from earlier versions**,
   and `rrt_connect` without `x_fn` now warns. Tests: 18 in `tests/test_rrt.py`.
+### Changed
+- **Behaviour changes from the seeding/refinement review fixes** (results are not
+  comparable across this change):
+  - With `reproducible=True`, no engine seed and a user-seeded primary integrator,
+    clones are now randomly seeded (they were integrator seed + i).
+  - Seeded CLI runs get different thermostat streams than before (Context seeds are now
+    `SeedSequence`-derived).
+  - Refinement runs that set `max_walker_evals` / `max_total_evals` give different
+    consensus paths, because truncated walkers are now dropped.
+  - Refinement: when every walker of an iteration is truncated the iteration is not
+    counted and the loop stops (`n_iterations_run == len(path_history) - 1`);
+    `budget_hit` is set only when the cap came from the `max_total_evals` share, not
+    from `max_walker_evals`.
+- Deferred: F5 (throttling the flush cost) is not part of this change.
+
+### Fixed
+- **Seeding and robustness review fixes.** The OpenMM CLI now seeds the primary
+  Langevin integrator (`build_simulation(seed=...)`) when `reproducible_md` is on and a
+  seed is given, so a one-worker run is reproducible. Every Context seed (primary and
+  clones) is `SeedSequence([seed, index])`-derived (`derive_context_seed`), so replicas
+  with consecutive seeds no longer share thermostat streams; `reproducible=True` without
+  a seed leaves clones randomly seeded. The final trajectory/metrics writes in the
+  OpenMM/AMBER/GROMACS CLIs are atomic (temp + rename) like the periodic flush. The
+  stop-signal handler returns at once on a repeated signal (no reentrant `Event.set`).
+  Path refinement: the resolved NN backend is stored in `RefinementResult.metadata`;
+  `PathGennieIterativeLearner(backend=...)`; walkers stopped by `max_walker_evals` or a
+  budget share are dropped from the consensus and counted in `n_walkers_truncated`; the
+  worker pool is terminated on exceptions/KeyboardInterrupt. Docs note that stop/resume
+  and the final frame produce off-grid frames.
+- **Output is no longer written only at the end** (PG-021). The shared driver calls a
+  backend flush hook every `pathgennie.flush_freq` cycles (default: `checkpoint_freq`,
+  else 100; at most once per `flush_interval_s`, default 900 s, because each flush
+  rewrites all frames, O(frames)) and on interruption: restart file first, then
+  `metrics.csv`, then the trajectory, atomically, for the OpenMM, AMBER and GROMACS
+  backends. Every finalize step is best effort (a failure only warns and never skips the
+  others or fails a successful run); the HDF5 checkpoint and cycle log are closed on
+  every exit path. A run killed at walltime now leaves its frames and metrics.
+- **Clean stop at walltime**: the driver installs no signal handlers. It exposes
+  `request_stop()` / a `stop_event` checked between cycles; the run finishes the current
+  cycle and finalizes normally. The `pg_*` CLIs install a handler only when
+  `pathgennie.stop_signal` is set (e.g. `USR1` with `#SBATCH --signal=B:USR1@600`), leave
+  a pre-existing handler alone, and exit with `128+signum` after writing the outputs.
+- The committed anchor is no longer released before `anchor` is reassigned (an error in
+  that window left a dangling handle).
+- **The final state is no longer lost** (PG-022). The last structure is always saved
+  as a frame (previously skipped when `max_cycle` was not a multiple of `save_freq`),
+  and a restart file (`restart.xml` / `restart.rst7` / `restart.gro`, see
+  `output.restart`) records the final anchor with velocities and box. GROMACS removes a
+  stale `restart.cpt` when the current anchor has none.
+
+### Changed
+- Consequences of the always-saved final frame: when `max_cycle` (or convergence/stop) is
+  not a save cycle the last frame is an **extra trailing frame**, so frame spacing is
+  uneven at the end and the frame index no longer maps to `cycle // save_freq` for the
+  last frame; with `collect_seeds` there is one extra seed, aligned with that frame.
+  With `save_subframes` the final frame is not added again when already saved.
+- The verbose per-cycle print (`verbosity`) no longer depends on `save_at`.
+
+### Added
+- `pathgennie.restart_from` (OpenMM): start a run from a previous run's XML restart
+  State, preserving positions, velocities and box (refused if it is this run's own restart
+  output; `distance_from_start` is then measured from the restart state).
+  `pathgennie.save_at: start|end|final` (default `start` = cycles 0, N, 2N, ...; `end` = N-1, 2N-1, ... the end of each block of N, matching patched group builds; `final` = only the final frame; the final frame is never duplicated); `flush_freq`/`flush_interval_s`
+  control flushing.
+- **Optional cost controls for `PathRefiner.refine`** (PG-001), all off by default:
+  `max_total_evals` (stop cleanly, return the best path so far, `budget_hit=True`),
+  `max_walker_evals` (per-walker cap) and `stall_steps`/`stall_tol` (drop walkers
+  whose progress `s` along the current path has not improved by `stall_tol` within that
+  many force evaluations, discarded trial segments included). Evaluations are MD steps, counted by `OpenMMEngine.steps_run`, and
+  are exposed as `RefinementResult.n_evals` / `n_walkers_stalled`. Caps are not
+  overshot by the built-in walker; an injected sampler may overshoot (it can only be
+  stopped between walkers) and should return `(traj, n_evals)` to be charged accurately.
+- **Serial trial scheme** (`pathgennie.scheme: serial`). The probe-until-accepted
+  cycle of the original PathGennie (0.0.0) is back as an option next to the default
+  parallel swarm: samplers are run from the anchor until one beats the record (best
+  committed metric so far; or the anchor with `serial.accept: anchor`), and that one
+  is committed. No softmax/`sigma`; the number of probes per cycle is logged as an
+  observable. `serial.max_try` censors a cycle (`on_max_try: best | stay`);
+  `serial.batch_size` runs probes concurrently with first-success-in-index-order
+  acceptance, which is statistically identical to a one-at-a-time loop, and derived
+  per-probe seeds make a seeded run independent of the batch size. Unlike 0.0.0, a
+  censored cycle is flagged, and probes that are not kept are released each batch.
+- **Streaming cycle/trial log** (top-level `log:` block, `core/cyclelog.py`):
+  `cycles.csv` (one row per cycle) and `trials.csv` (one row per evaluated trial,
+  variable count per cycle) grow while the run proceeds; user observables add
+  columns. Works for both schemes and all three backends.
+- **`pathgennie.reproducible_md`** (OpenMM). With `seed` set, each pooled (cloned)
+  Context gets a deterministic thermostat seed once, at construction. Nothing is
+  rebuilt or reinitialised per segment.
+
+### Fixed
+- **Path refinement no longer requires torch** (PG-004). `pathrefinement.ensemblerefiner`
+  imports torch lazily (only when `EnsemblePathRefinerFast` is built) and a pure-NumPy
+  twin, `EnsemblePathRefinerNumpy` (same model and loss, hand-written Adam/backprop),
+  is selected by `PathRefinementConfig.nn_backend = "auto" | "numpy" | "torch"`
+  (`auto`: torch if `import torch` succeeds, else NumPy; use `nn_backend="numpy"` when
+  torch would crash the process, e.g. PLUMED + libtorch). `make_ensemble_refiner()` is the factory.
+- **Seeded OpenMM runs no longer rebuild the Context per trial** (PG-007). The
+  per-segment `Context.reinitialize` made seeded runs ~10x slower than unseeded ones
+  and did not actually re-seed the thermostat (the checkpoint restores the RNG
+  stream). Per-trial randomness now comes from the seeded velocity draw; thermostat
+  noise is reproducible with a single worker (see `backends/openmm/engine.py`).
+- Subframe replay used the chosen trial's position among the *surviving* trials as
+  its seed index, so after a quarantined trial the replayed segment could be a
+  different trial's. Trials now carry their own seed index.
 
 ## [2.0.0] - 2026-08-02
 

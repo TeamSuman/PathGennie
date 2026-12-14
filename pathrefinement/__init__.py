@@ -2,7 +2,8 @@
 
 Only the dependency-free primitives (``PathCV``, ``PrincipalCurve``) import
 eagerly. The analytic ``*Potential`` classes pull in ``openmm`` and
-``PathRefiner`` pulls in ``openmm`` + ``torch``; those are optional
+``PathRefiner`` pulls in ``openmm`` (torch is optional too: a NumPy backend
+is used when it is absent); those are optional
 dependencies, so they load lazily on first access. This means ``import
 pathrefinement`` succeeds on a base install and only touching a heavy symbol
 without its dependency raises a clear, actionable error.

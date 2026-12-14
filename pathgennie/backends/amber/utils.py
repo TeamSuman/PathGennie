@@ -432,6 +432,53 @@ def write_trajectory(
         write_native_trajectory(path, topology_info, frames, dt=dt)
 
 
+def atomic_write(path: Path, write) -> None:
+    """Call ``write(tmp)`` on a sibling temp file (same suffix) and rename it over
+    ``path``, so a kill mid-write never truncates an existing valid file."""
+    import os
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f"{path.stem}.partial{path.suffix}")
+    write(tmp)
+    os.replace(tmp, path)
+
+
+def make_output_flusher(
+    trajectory_path: Path, metrics_path: Path, topology_info: dict[str, object], *,
+    dt: float | None = None, wrap_pbc: bool = False,
+):
+    """Return ``flush(frames, metrics)`` that rewrites both output files atomically.
+
+    Called periodically by the driver so an interrupted run leaves its frames and
+    metrics on disk. Each call writes the *complete* current content to a sibling
+    temp file (same suffix, so the format is unchanged) and renames it over the
+    target; the file is therefore always valid, and the last call of a completed
+    run is byte-for-byte what the end-of-run writer produces.
+    """
+    _atomic = atomic_write
+
+    def flush(frames: np.ndarray, metrics: np.ndarray) -> None:
+        # metrics first (tiny, always valid), then the trajectory (O(frames) rewrite);
+        # a failure of one does not prevent the other.
+        errors = []
+        if len(metrics) > 0:
+            try:
+                _atomic(metrics_path, lambda t: write_metrics_csv(t, metrics))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+        if len(frames) > 0:
+            try:
+                out = wrap_frames_pbc(frames, topology_info) if wrap_pbc else frames
+                _atomic(trajectory_path, lambda t: write_trajectory(t, topology_info, out, dt=dt))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+        if errors:
+            raise errors[0]
+
+    return flush
+
+
 def read_native_trajectory(path: Path, topology: Optional[Path | str] = None) -> np.ndarray:
     """Read a binary trajectory and return all frames as ``(n_frames, n_atoms, 3)`` in Ångström.
 

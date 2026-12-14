@@ -89,5 +89,35 @@ class Engine(Protocol):
         Used by checkpoint restart to re-create an anchor handle from the saved
         coordinates.  Velocities do not need to be restored because the next
         cycle always starts with ``randomize_velocities=True`` for τ1.
+
+        Engines of periodic systems should also accept ``box=`` (``(3, 3)`` rows
+        in Å) and restore it; see the optional methods below.
         """
         ...
+
+
+# Optional engine methods (not part of the runtime-checked protocol, so existing
+# engines remain valid; :mod:`pathgennie.core.box` uses them when present):
+#
+#   get_box(handle) -> (3, 3) array of box-vector rows in Å, or None
+#       The periodic box of the stored frame. Under a barostat each frame has
+#       its own box; projection/convergence functions that declare a ``box``
+#       parameter receive it.
+#
+#   create_handle(coords, box=None) -> Handle
+#       As above, restoring ``box`` for the new handle (checkpoint resume of a
+#       constant-pressure run would otherwise restart in the starting box).
+#
+#   run_until(handle, max_steps, stop_fn, *, check_every=10, randomize_velocities=False,
+#             seed, device=None, save_subframes=False, subframe_stride=None)
+#       -> (new_handle, steps_run, stopped, subframes | None)
+#       Variable-length segment: integrate in chunks of ``check_every`` steps and
+#       evaluate ``stop_fn(coords)`` (``(n_atoms, 3)`` in Å, returns bool) after each
+#       chunk; the returned handle is the state at the chunk where it fired (or at
+#       ``max_steps``). Implemented by the OpenMM backend; used by swarm runners
+#       (first-exit / Fleming-Viot style) that need early stopping.
+#
+#   set_global_parameters(**params) -> None
+#       Set engine/Context global parameters (e.g. a bias-force strength) applied
+#       before every subsequent segment. The parameter must already exist on a Force
+#       of the System before the engine's Context pool is built (OpenMM backend).

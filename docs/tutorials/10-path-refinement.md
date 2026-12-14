@@ -31,8 +31,8 @@ change per iteration) and the `(s, z)` projection of the refined path.
 
 Each outer iteration (see [Path Refinement](../path-refinement.md)):
 
-1. seeds short PathGennie trajectories along the current path, kept near it in
-   `(s, z)` space;
+1. runs PathGennie walkers that start from the reactant end of the current path
+   and advance along its path CV `s`, kept near it in `(s, z)` space;
 2. fits a principal-curve / neural `t → x` consensus to the pooled trajectories;
 3. replaces the path with the consensus and repeats until the path stops moving.
 

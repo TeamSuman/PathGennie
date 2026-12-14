@@ -45,6 +45,7 @@ import warnings
 
 import numpy as np
 
+from pathgennie.core.box import call_with_box, frame_coords
 from pathgennie.core.engine import Engine, Handle
 from pathgennie.core.parallel import ParallelExecutor, SerialExecutor
 from pathgennie.core.selection import softmax_select
@@ -211,10 +212,11 @@ class RRT:
 
     # -- helpers -------------------------------------------------------------
     def _cv_of(self, coords: np.ndarray) -> np.ndarray:
-        return np.atleast_1d(np.asarray(self.cv_fn(coords), dtype=float))
+        # coords may be a FrameCoords carrying the frame's periodic box; cv_fn gets ``box=`` if it declares it.
+        return np.atleast_1d(np.asarray(call_with_box(self.cv_fn, coords), dtype=float))
 
     def _cv(self, handle: Handle) -> np.ndarray:  # kept for callers of the old private name
-        return self._cv_of(self.engine.get_coords(handle))
+        return self._cv_of(frame_coords(self.engine, handle))
 
     def cvs(self) -> np.ndarray:
         return self._cv_arr[:len(self.nodes)]
@@ -242,11 +244,11 @@ class RRT:
         self.nodes.append(node)
 
     def add_node(self, handle: Handle, parent: Optional[int]) -> Node:
-        coords = np.asarray(self.engine.get_coords(handle), dtype=float)
+        coords = frame_coords(self.engine, handle)
         cv = self._cv_of(coords)
         x = cv if self.x_fn is None else np.asarray(self.x_fn(coords), dtype=float).ravel()
         node = Node(id=len(self.nodes), handle=handle, cv=cv, parent=parent, x=x,
-                    coords=coords.copy() if self.keep_coords else None)
+                    coords=np.array(coords, dtype=float) if self.keep_coords else None)
         self._store(node)
         return node
 
@@ -327,7 +329,7 @@ class RRT:
         self.calls += self.n_expand * self.tau1 + self.tau2
 
         if self.min_node_dist > 0.0:
-            coords = np.asarray(self.engine.get_coords(runner), dtype=float)
+            coords = frame_coords(self.engine, runner)
             x = self._cv_of(coords) if self.x_fn is None else np.asarray(self.x_fn(coords), dtype=float).ravel()
             d = np.linalg.norm(self.xs() - x, axis=1)
             j = int(d.argmin())

@@ -24,8 +24,11 @@ from typing import Any, Mapping
 
 import numpy as np
 
-from pathgennie.backends.amber.utils import read_native_trajectory
-from pathgennie.core.driver import PathGennieDriver
+from pathgennie.backends.amber.utils import atomic_write, make_output_flusher, read_native_trajectory
+from pathgennie.core.box import FrameCoords, call_with_box
+from pathgennie.core.cyclelog import build_cycle_logger
+from pathgennie.core.stopsignal import run_with_stop_signal, stop_on_signal
+from pathgennie.core.driver import PathGennieDriver, output_options, scheme_options
 from pathgennie.core.parallel import ThreadDevicePool, resolve_cuda_visible_device
 from pathgennie.core.progress import DEFAULT_ESCAPE_METRIC, EscapeMetric, TargetMetric
 from pathgennie.core.strategy import resolve_profile
@@ -35,6 +38,7 @@ from pathgennie.utils.scratch import resolve_scratch_dir
 from .utils import (
     enrich_args,
     load_function,
+    read_gro_box,
     read_gro_coords,
     read_masses_from_topology,
     read_topology_info,
@@ -261,6 +265,25 @@ class CoreGromacsEngine:
             raise ValueError(f"GROMACS segment produced non-finite coordinates: {handle}")
         return coords
 
+    def write_restart(self, handle: str, path) -> None:
+        """Copy the handle's .gro (and its .cpt, if any) to ``path`` (+ ``.cpt``) atomically."""
+        import os
+
+        src = Path(handle)
+        dst = Path(path)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        pairs = [(src, dst)]
+        if src.with_suffix(".cpt").exists():
+            pairs.append((src.with_suffix(".cpt"), dst.with_suffix(".cpt")))
+        else:
+            # A restart.cpt left by an earlier flush belongs to an older anchor; a
+            # .gro/.cpt pair that disagrees would be worse than no .cpt.
+            dst.with_suffix(".cpt").unlink(missing_ok=True)
+        for a, b in pairs:
+            tmp = b.with_name(b.name + ".tmp")
+            tmp.write_bytes(a.read_bytes())
+            os.replace(tmp, b)
+
     def release(self, handle: str) -> None:
         gro = Path(handle)
         for sibling in gro.parent.glob(gro.with_suffix("").name + ".*"):
@@ -269,12 +292,16 @@ class CoreGromacsEngine:
             except OSError:
                 pass
 
-    def create_handle(self, coords: np.ndarray) -> str:
-        """Write coordinates to a new .gro file and return its path."""
+    def get_box(self, handle: str) -> "np.ndarray | None":
+        """Box of the frame (the .gro box line) as ``(3, 3)`` rows in Å."""
+        return read_gro_box(handle)
+
+    def create_handle(self, coords: np.ndarray, box: "np.ndarray | None" = None) -> str:
+        """Write coordinates (and the frame's box, if given) to a new .gro file and return its path."""
         if self.template_gro is None:
             raise RuntimeError("Cannot create handle from coords: no template_gro set on CoreGromacsEngine")
         gro_path = self.scratch_dir / f"ckpt_{self._uid()}.gro"
-        write_gro_coords(self.template_gro, gro_path, coords)
+        write_gro_coords(self.template_gro, gro_path, coords, box=box)
         return str(gro_path)
 
 
@@ -293,7 +320,7 @@ class CoreGromacsEngine:
             raise RuntimeError("\n".join(message)) from exc
 
 
-def run(case_dir: Path, config_name: str = "input.yaml") -> None:
+def _run(case_dir: Path, config_name: str, stop, stack) -> None:
     case_dir = case_dir.resolve()
     os.chdir(case_dir)
     cfg_model = load_config(case_dir / config_name)
@@ -393,7 +420,8 @@ def run(case_dir: Path, config_name: str = "input.yaml") -> None:
     projection_args = enrich_args(projection_args, topology_info)
     convergence_args = enrich_args(convergence_args, topology_info)
 
-    start_cv = np.asarray(proj_fn(read_gro_coords(initial_structure), **projection_args), dtype=float)
+    start_coords = FrameCoords(read_gro_coords(initial_structure), read_gro_box(initial_structure))
+    start_cv = np.asarray(call_with_box(proj_fn, start_coords, **projection_args), dtype=float)
     print(f"Initial CV: {start_cv}")
 
     # Optional per-component CV periods (e.g. [360.0, 360.0] for dihedrals in
@@ -415,7 +443,7 @@ def run(case_dir: Path, config_name: str = "input.yaml") -> None:
         )
 
     def convergence(coords: np.ndarray) -> bool:
-        return bool(conv_fn(coords, **convergence_args))
+        return bool(call_with_box(conv_fn, coords, **convergence_args))
 
     engine = CoreGromacsEngine(
         topology=topology,
@@ -456,6 +484,22 @@ def run(case_dir: Path, config_name: str = "input.yaml") -> None:
                 f"Set 'overwrite: true' in pathgennie config to overwrite, or remove existing files."
             )
 
+    # Physical time between saved frames: each saved cycle spans tau1 + tau2
+    # integrator steps, and frames are kept every save_freq cycles.
+    # float() cast required: read_mdp() returns dict[str, str].
+    timestep_ps = float(mdp_controls.get("dt", 0.002))
+    save_freq = int(pg_cfg.get("save_freq", 10))
+    if pg_cfg.get("save_subframes", False):
+        trajectory_dt = pg_cfg.get("subframe_stride", 1) * timestep_ps
+    else:
+        trajectory_dt = save_freq * (pg_cfg["tau1_steps"] + pg_cfg["tau2_steps"]) * timestep_ps
+    restart_name = cfg.get("output", {}).get("restart", "restart.gro")
+    restart_path = output_dir / restart_name if restart_name else None
+
+    # Opt-in (pathgennie.stop_signal): the handler only sets a flag the driver checks
+    # between cycles; the run then finalises normally and exits 128+signum at the end.
+    stack.enter_context(stop_on_signal(pg_cfg.get("stop_signal"), stop))
+
     driver = PathGennieDriver(
         engine, progress, convergence,
         executor=executor,
@@ -467,6 +511,16 @@ def run(case_dir: Path, config_name: str = "input.yaml") -> None:
         save_subframes=pg_cfg.get("save_subframes", False),
         subframe_stride=pg_cfg.get("subframe_stride", 1),
         checkpoint_freq=pg_cfg.get("checkpoint_freq", 0),
+        **scheme_options(pg_cfg),
+        **output_options(
+            pg_cfg, restart_path=restart_path, stop_event=stop.event,
+            flush_fn=make_output_flusher(trajectory_path, metrics_path, topology_info,
+                                         dt=trajectory_dt),
+        ),
+        cycle_logger=build_cycle_logger(
+            cfg, output_dir, lambda m, f: load_function(case_dir, m, f),
+            append=is_resuming, enrich=lambda a: enrich_args(a, topology_info),
+        ),
     )
 
     downstream = pg_cfg.get("downstream")
@@ -481,25 +535,24 @@ def run(case_dir: Path, config_name: str = "input.yaml") -> None:
         checkpoint_path=checkpoint_path,
         checkpoint_freq=pg_cfg.get("checkpoint_freq", 0),
     )
+    stop.stopped_early = driver.stopped_early
     seed_handles = None
     if downstream:
         traj, metrics, seed_handles = result
     else:
         traj, metrics = result
-    # Physical time between saved frames: each saved cycle spans tau1 + tau2
-    # integrator steps, and frames are kept every save_freq cycles.
-    # float() cast required: read_mdp() returns dict[str, str].
-    timestep_ps = float(mdp_controls.get("dt", 0.002))
-    save_freq = int(pg_cfg.get("save_freq", 10))
-    if pg_cfg.get("save_subframes", False):
-        trajectory_dt = pg_cfg.get("subframe_stride", 1) * timestep_ps
+    # A stop before the first cycle completed leaves no frames to write.
+    if len(traj) > 0:
+        atomic_write(trajectory_path,
+                     lambda t: write_trajectory(t, topology_info, traj, dt=trajectory_dt))
     else:
-        trajectory_dt = save_freq * (pg_cfg["tau1_steps"] + pg_cfg["tau2_steps"]) * timestep_ps
-    write_trajectory(trajectory_path, topology_info, traj, dt=trajectory_dt)
-    write_metrics_csv(metrics_path, metrics)
+        print("No cycle completed: no trajectory written")
+    atomic_write(metrics_path, lambda t: write_metrics_csv(t, metrics))
 
     # Optional downstream enhanced-sampling stage (uses scratch, so before cleanup).
-    if downstream:
+    if downstream and stop.cut_short:
+        print("Stopped by signal: skipping the downstream stage")
+    elif downstream:
         from pathgennie.sampling.runner import make_scalar_cv, run_downstream
         stage_cfg = dict(cfg.get(downstream, {}))
         component = stage_cfg.pop("cv_component", 0)
@@ -516,6 +569,10 @@ def run(case_dir: Path, config_name: str = "input.yaml") -> None:
     print(f"Metric samples: {len(metrics)}")
     print(f"Reactive path: {trajectory_path}")
     print(f"Metrics: {metrics_path}")
+
+
+def run(case_dir: Path, config_name: str = "input.yaml") -> None:
+    run_with_stop_signal(_run, case_dir, config_name)
 
 
 def main() -> None:

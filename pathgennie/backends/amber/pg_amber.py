@@ -16,7 +16,10 @@ from pathlib import Path
 
 import numpy as np
 
-from pathgennie.core.driver import PathGennieDriver
+from pathgennie.core.box import FrameCoords, call_with_box
+from pathgennie.core.cyclelog import build_cycle_logger
+from pathgennie.core.stopsignal import run_with_stop_signal, stop_on_signal
+from pathgennie.core.driver import PathGennieDriver, output_options, scheme_options
 from pathgennie.core.parallel import ThreadDevicePool
 from pathgennie.core.progress import DEFAULT_ESCAPE_METRIC, EscapeMetric, TargetMetric
 from pathgennie.core.strategy import resolve_profile
@@ -29,15 +32,18 @@ from .utils import (
     enrich_args,
     load_function,
     parse_prmtop,
+    read_rst7_box,
     read_rst7_coords,
     resolve_case_path,
+    atomic_write,
+    make_output_flusher,
     wrap_frames_pbc,
     write_metrics_csv,
     write_trajectory,
 )
 
 
-def run(case_dir: Path | str, config_name: str = "input.yaml") -> None:
+def _run(case_dir: Path | str, config_name: str, stop, stack) -> None:
     # Accept a plain string as well as a Path. Callers naturally write run(".", ...) and
     # the resulting AttributeError ('str' object has no attribute 'resolve') fires only
     # after the engine has been constructed, so a QM/MM job can burn its setup before
@@ -99,8 +105,8 @@ def run(case_dir: Path | str, config_name: str = "input.yaml") -> None:
     projection_args = enrich_args(projection_args, topology_info)
     convergence_args = enrich_args(convergence_args, topology_info)
 
-    start_coords = read_rst7_coords(initial_restart)
-    start_cv = np.asarray(proj_fn(start_coords, **projection_args), dtype=float)
+    start_coords = FrameCoords(read_rst7_coords(initial_restart), read_rst7_box(initial_restart))
+    start_cv = np.asarray(call_with_box(proj_fn, start_coords, **projection_args), dtype=float)
     print(f"Initial CV: {start_cv}")
 
     # Optional per-component CV periods (e.g. [360.0, 360.0] for dihedrals in
@@ -124,7 +130,7 @@ def run(case_dir: Path | str, config_name: str = "input.yaml") -> None:
         )
 
     def convergence(coords: np.ndarray) -> bool:
-        return bool(conv_fn(coords, **convergence_args))
+        return bool(call_with_box(conv_fn, coords, **convergence_args))
 
     # Guard against CPU oversubscription: when several segments run concurrently
     # (workers_per_device > 1 on CPU, or an MPI/threaded pmemd), each subprocess
@@ -141,7 +147,6 @@ def run(case_dir: Path | str, config_name: str = "input.yaml") -> None:
 
     # Carry the periodic box so restarts built from bare coordinates (checkpoint
     # resume, WE seeding) stay valid for solvated systems.
-    from .utils import read_rst7_box
     box = read_rst7_box(initial_restart)
 
     # The prmtop's %FLAG BOX_DIMENSIONS records the box tleap wrote at SOLVATION time, before
@@ -225,6 +230,22 @@ def run(case_dir: Path | str, config_name: str = "input.yaml") -> None:
                 f"Set 'overwrite: true' in pathgennie config to overwrite, or remove existing files."
             )
 
+    # Physical time between saved frames: each saved cycle spans tau1 + tau2
+    # integrator steps, and frames are kept every save_freq cycles.
+    timestep_ps = float(mdin_controls.get("dt", 0.002))
+    save_freq = int(pg_cfg.get("save_freq", 10))
+    if pg_cfg.get("save_subframes", False):
+        trajectory_dt = pg_cfg.get("subframe_stride", 1) * timestep_ps
+    else:
+        trajectory_dt = save_freq * (pg_cfg["tau1_steps"] + pg_cfg["tau2_steps"]) * timestep_ps
+    wrap_pbc = bool(cfg.get("output", {}).get("wrap_pbc", False))
+    restart_name = cfg.get("output", {}).get("restart", "restart.rst7")
+    restart_path = output_dir / restart_name if restart_name else None
+
+    # Opt-in (pathgennie.stop_signal): the handler only sets a flag the driver checks
+    # between cycles; the run then finalises normally and exits 128+signum at the end.
+    stack.enter_context(stop_on_signal(pg_cfg.get("stop_signal"), stop))
+
     driver = PathGennieDriver(
         engine, progress, convergence,
         executor=executor,
@@ -239,6 +260,16 @@ def run(case_dir: Path | str, config_name: str = "input.yaml") -> None:
         selection=pg_cfg.get("selection", "softmax"),
         accept_batch=int(pg_cfg.get("accept_batch", 0)),
         trial_log=pg_cfg.get("trial_log"),
+        **scheme_options(pg_cfg),
+        **output_options(
+            pg_cfg, restart_path=restart_path, stop_event=stop.event,
+            flush_fn=make_output_flusher(trajectory_path, metrics_path, topology_info,
+                                         dt=trajectory_dt, wrap_pbc=wrap_pbc),
+        ),
+        cycle_logger=build_cycle_logger(
+            cfg, output_dir, lambda m, f: load_function(case_dir, m, f),
+            append=is_resuming, enrich=lambda a: enrich_args(a, topology_info),
+        ),
     )
 
     downstream = pg_cfg.get("downstream")
@@ -253,27 +284,28 @@ def run(case_dir: Path | str, config_name: str = "input.yaml") -> None:
         checkpoint_path=checkpoint_path,
         checkpoint_freq=pg_cfg.get("checkpoint_freq", 0),
     )
+    stop.stopped_early = driver.stopped_early
     seed_handles = None
     if downstream:
         traj, metrics, seed_handles = result
     else:
         traj, metrics = result
 
-    if cfg.get("output", {}).get("wrap_pbc", False):
-        traj = wrap_frames_pbc(traj, topology_info)
-    # Physical time between saved frames: each saved cycle spans tau1 + tau2
-    # integrator steps, and frames are kept every save_freq cycles.
-    timestep_ps = float(mdin_controls.get("dt", 0.002))
-    save_freq = int(pg_cfg.get("save_freq", 10))
-    if pg_cfg.get("save_subframes", False):
-        trajectory_dt = pg_cfg.get("subframe_stride", 1) * timestep_ps
+    # Metrics first, so they survive any trajectory problem.
+    atomic_write(metrics_path, lambda t: write_metrics_csv(t, metrics))
+    # A stop before the first cycle completed leaves no frames to write.
+    if len(traj) > 0:
+        if wrap_pbc:
+            traj = wrap_frames_pbc(traj, topology_info)
+        atomic_write(trajectory_path,
+                     lambda t: write_trajectory(t, topology_info, traj, dt=trajectory_dt))
     else:
-        trajectory_dt = save_freq * (pg_cfg["tau1_steps"] + pg_cfg["tau2_steps"]) * timestep_ps
-    write_metrics_csv(metrics_path, metrics)       # first, so the metrics survive any trajectory problem
-    write_trajectory(trajectory_path, topology_info, traj, dt=trajectory_dt)
+        print("No cycle completed: no trajectory written")
 
     # Optional downstream enhanced-sampling stage (uses scratch, so before cleanup).
-    if downstream:
+    if downstream and stop.cut_short:
+        print("Stopped by signal: skipping the downstream stage")
+    elif downstream:
         from pathgennie.sampling.runner import make_scalar_cv, run_downstream
         stage_cfg = dict(cfg.get(downstream, {}))
         component = stage_cfg.pop("cv_component", 0)
@@ -290,6 +322,10 @@ def run(case_dir: Path | str, config_name: str = "input.yaml") -> None:
     print(f"Metric samples: {len(metrics)}")
     print(f"Reactive path: {trajectory_path}")
     print(f"Metrics: {metrics_path}")
+
+
+def run(case_dir: Path | str, config_name: str = "input.yaml") -> None:
+    run_with_stop_signal(_run, case_dir, config_name)
 
 
 def main() -> None:
