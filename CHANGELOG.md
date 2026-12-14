@@ -7,6 +7,14 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ## [Unreleased]
 
 ### Added
+- **String refiners** (`pathrefinement/string.py`): `MeanForceString` (restrained-mean update, Rosta et al. 2011) and
+  `SwarmString` (Pan, Sezer and Roux 2008) refine a path in CV space to the minimum free-energy path. Engine-agnostic
+  (the dynamics are a callable), NumPy only, with a reference `LangevinSampler` for analytic potentials. The
+  mean-force update takes the metric tensor of the CVs from the sampler; periodic CVs, fixed or free end images and
+  sampler-reported force calls are supported. The swarm drift is taken per trajectory (end minus start); the update is
+  not projected by default (simplified string); the stopping rule tests the net drift over a window. The walker
+  protocol (`PathRefiner`) is unchanged and stays the default. Tests: `tests/test_string_refiners.py`. Example:
+  `examples/refinement_comparison/`. Docs: `docs/string-refiners.md`, with a measured comparison of the refiners.
 - **Runner velocity option** (29 Nov 2026; `PathGennieDriver(runner_velocities="continue"|"fresh")`). "fresh" runs the
   tau2 runner from fresh Maxwell-Boltzmann velocities at the chosen sampler's end coordinates; samplers and the seed
   stream are unchanged; the subframe replay runs the runner by the same rule. Default "continue" leaves the driver
