@@ -330,8 +330,13 @@ def test_write_native_trajectory_orthorhombic_fallback_unchanged(tmp_path):
         np.testing.assert_allclose(ts.dimensions, [30.0, 40.0, 50.0, 90.0, 90.0, 90.0], rtol=1e-4)
 
 
-def _prmtop_with_box(tmp_path, values):
+def _prmtop_with_box(tmp_path, values, ifbox=None):
     lines = PRMTOP.read_text().splitlines()
+    if ifbox is not None:
+        j = next(k for k, l in enumerate(lines) if l.strip() == "%FLAG POINTERS")
+        row = lines[j + 4].split()                     # third POINTERS row holds entries 21-30; IFBOX is the 28th
+        row[7] = str(ifbox)
+        lines[j + 4] = "".join(f"{int(v):8d}" for v in row)
     i = next(k for k, l in enumerate(lines) if l.strip() == "%FLAG BOX_DIMENSIONS")
     lines[i + 2] = "".join(f"{v:16.8E}" for v in values)
     out = tmp_path / "boxed.prmtop"
@@ -343,7 +348,7 @@ def test_prmtop_truncated_octahedron_keeps_beta_in_box_vectors(tmp_path):
     """BOX_DIMENSIONS is ``beta a b c``; dropping beta wrote a 90/90/90 cell for a truncated octahedron."""
     from pathgennie.backends.amber.utils import unitcell_dimensions
 
-    info = parse_prmtop(_prmtop_with_box(tmp_path, [109.4712190, 60.0, 60.0, 60.0]))
+    info = parse_prmtop(_prmtop_with_box(tmp_path, [109.4712190, 60.0, 60.0, 60.0], ifbox=2))
     np.testing.assert_allclose(info["box_lengths"], [60.0, 60.0, 60.0])
     assert info["box_vectors"] is not None
     pytest.importorskip("MDAnalysis")
@@ -363,3 +368,22 @@ def test_unitcell_dimensions_rejects_a_zero_volume_cell():
     np.testing.assert_allclose(dims, [10.0, 9.0, 3.6, 90.0, 90.0, 90.0], rtol=1e-6)
     nan_box = [[np.nan, 0, 0], [0, 1, 0], [0, 0, 1]]
     assert unitcell_dimensions({"box_vectors": nan_box, "box_lengths": [1.0, 1.0, 1.0]})[3] == 90.0
+
+
+@pytest.mark.parametrize("ifbox", [1, 3])
+def test_prmtop_monoclinic_beta_is_not_expanded_to_all_three_angles(tmp_path, ifbox):
+    info = parse_prmtop(_prmtop_with_box(tmp_path, [100.0, 40.0, 50.0, 60.0], ifbox=ifbox))
+    assert info["box_vectors"] is None                   # only the truncated octahedron (IFBOX 2) has alpha=beta=gamma
+    np.testing.assert_allclose(info["box_lengths"], [40.0, 50.0, 60.0])
+
+
+def test_restart_box_overrides_a_stale_triclinic_prmtop_box(tmp_path):
+    from pathgennie.backends.amber.pg_amber import _apply_restart_box
+    from pathgennie.backends.amber.utils import unitcell_dimensions
+
+    info = parse_prmtop(_prmtop_with_box(tmp_path, [109.4712190, 60.0, 60.0, 60.0], ifbox=2))
+    _apply_restart_box(info, np.array([55.0, 55.0, 55.0, 109.4712190, 109.4712190, 109.4712190]))
+    np.testing.assert_allclose(unitcell_dimensions(info), [55, 55, 55, 109.4712, 109.4712, 109.4712], atol=1e-3)
+    _apply_restart_box(info, np.array([50.0, 51.0, 52.0, 90.0, 90.0, 90.0]))
+    assert info["box_vectors"] is None
+    np.testing.assert_allclose(unitcell_dimensions(info)[:3], [50, 51, 52])

@@ -199,13 +199,21 @@ def parse_prmtop(path: str | Path) -> dict[str, object]:
     box_lengths = None
     box_vectors = None
     try:
+        ifbox = int(read_prmtop_flag(path, "POINTERS") and
+                    "".join(read_prmtop_flag(path, "POINTERS")).split()[27])
+    except (KeyError, IndexError, ValueError):
+        ifbox = None
+    try:
         box_values = [float(value) for line in read_prmtop_flag(path, "BOX_DIMENSIONS") for value in line.split()]
         if len(box_values) >= 4:
             box_lengths = np.asarray(box_values[1:4], dtype=float)
             beta = box_values[0]
             # BOX_DIMENSIONS is ``beta a b c``; AMBER uses the one angle for all three (truncated octahedron:
             # 109.4712 degrees), so keeping only a, b, c would write a 90/90/90 cell of the wrong volume.
-            if abs(beta - 90.0) > 1e-3 and 0.0 < beta < 180.0 and np.all(box_lengths > 0.0):
+            # alpha=gamma=beta is only right for the truncated octahedron (IFBOX == 2); a monoclinic or
+            # other cell has independent angles the prmtop does not record (the restart supplies them).
+            is_octa = ifbox == 2 if ifbox is not None else abs(beta - 109.4712) < 0.01
+            if is_octa and abs(beta - 90.0) > 1e-3 and 0.0 < beta < 180.0 and np.all(box_lengths > 0.0):
                 from pathgennie.core.box import box_from_lengths_angles
 
                 box_vectors = box_from_lengths_angles(*box_lengths, beta, beta, beta)

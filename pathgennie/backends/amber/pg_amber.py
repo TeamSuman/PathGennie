@@ -163,10 +163,7 @@ def _run(case_dir: Path | str, config_name: str, stop, stack) -> None:
     # trajectory was unusable for any periodic analysis.
     #
     # The restart is the only source that knows the CURRENT box, so it wins here.
-    if box is not None:
-        b = np.asarray(box, dtype=float).ravel()[:3]
-        if b.shape == (3,) and np.all(b > 0.0):
-            topology_info["box_lengths"] = b
+    _apply_restart_box(topology_info, box)
 
     # Optional per-segment adaptive QM solvent (md.adaptive_qm). Atom numbers in the config are
     # 1-based, like every other atom number an Amber user writes; residues are 1-based too.
@@ -320,6 +317,23 @@ def _run(case_dir: Path | str, config_name: str, stop, stack) -> None:
     print(f"Metric samples: {len(metrics)}")
     print(f"Reactive path: {trajectory_path}")
     print(f"Metrics: {metrics_path}")
+
+
+def _apply_restart_box(topology_info: dict, box) -> None:
+    """Make the restart's box (current, post-NPT) win over the prmtop's solvation-time box."""
+    if box is None:
+        return
+    b = np.asarray(box, dtype=float).ravel()[:3]
+    if b.shape == (3,) and np.all(b > 0.0):
+        topology_info["box_lengths"] = b
+        # box_vectors (from the stale prmtop) is preferred by unitcell_dimensions, so it must follow
+        # the restart too: the restart's angles, or None for an orthorhombic cell.
+        rst = np.asarray(box, dtype=float).ravel()
+        if rst.size >= 6 and np.any(np.abs(rst[3:6] - 90.0) > 1e-3):
+            from pathgennie.core.box import box_from_lengths_angles
+            topology_info["box_vectors"] = box_from_lengths_angles(*rst[:6])
+        else:
+            topology_info["box_vectors"] = None
 
 
 def run(case_dir: Path | str, config_name: str = "input.yaml") -> None:
