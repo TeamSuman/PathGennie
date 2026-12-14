@@ -286,7 +286,7 @@ def test_all_diverged_swarm_returns_none_counts_calls_and_the_search_continues()
     result = rrt.build(start, max_iter=3, goal_tol=0.5)
     assert result.n_diverged == 4
     assert result.tree_size == 3                         # root + the 2 later expansions
-    assert result.calls == 3 * (4 * 4 + 2)               # the diverged expansion's force calls are counted
+    assert result.calls == 4 * 4 + 2 * (4 * 4 + 2)       # the all-diverged swarm costs 4*tau1 but no tau2 runner
     assert len(engine._cache) == 4                       # start + root clone + 2 nodes: nothing leaked
     rrt2, start2, _ = _nan_rrt(_flaky(set(range(2, 6))))
     assert rrt2.extend(rrt2.add_node(rrt2.engine.clone_anchor(start2), None), np.zeros(2)) is None
@@ -305,8 +305,10 @@ def test_extend_raises_only_after_n_consecutive_all_diverged_expansions():
     with pytest.raises(RuntimeError, match="consecutive"):
         rrt.extend(root, np.zeros(2))
     # a good expansion resets the streak; max_consecutive_diverged=None never raises
+    state["bad"] = False
     rrt2, start2, _ = _nan_rrt(cv, max_consecutive_diverged=None)
     root2 = rrt2.add_node(rrt2.engine.clone_anchor(start2), None)
+    state["bad"] = True
     assert all(rrt2.extend(root2, np.zeros(2)) is None for _ in range(30))
 
 
@@ -395,3 +397,9 @@ def test_rrt_connect_with_an_all_diverged_swarm_stalls_and_still_stops_at_the_bu
         executor=SerialExecutor(), seed=0, max_calls=100, connect_tol=0.01,
     )
     assert result.n_diverged >= 8 and not result.success and result.calls >= 100
+
+
+def test_nonfinite_root_raises_value_error():
+    rrt, start, _ = _nan_rrt(_flaky({1}))                # call 1 = the root measurement
+    with pytest.raises(ValueError, match="non-finite"):
+        rrt.add_node(rrt.engine.clone_anchor(start), None)

@@ -264,6 +264,8 @@ class RRT:
         if _measured is None:
             coords = frame_coords(self.engine, handle)
             cv, x = self._cv_x(coords)
+        if parent is None and not self._finite(coords, cv, x):
+            raise ValueError("non-finite CV or coordinates at a tree root; check the start/goal structure and cv_fn")
         node = Node(id=len(self.nodes), handle=handle, cv=cv, parent=parent, x=x,
                     coords=np.array(coords, dtype=float) if self.keep_coords else None)
         self._store(node)
@@ -355,7 +357,7 @@ class RRT:
             for j, t in enumerate(trials):
                 if j not in ok:
                     drop(t)
-            self.calls += self.n_expand * self.tau1 + self.tau2      # spent whether or not anything survives
+            self.calls += self.n_expand * self.tau1      # the swarm is spent whether or not anything survives
             if not ok:
                 return self._diverged()
             metrics = np.array([-np.linalg.norm(cvs[j] - q_rand) for j in ok], dtype=float)
@@ -364,6 +366,7 @@ class RRT:
                 if trials[j] is not chosen:
                     drop(trials[j])
 
+            self.calls += self.tau2                      # charged only once the runner really runs
             runner = self.engine.run_segment(
                 chosen, self.tau2, randomize_velocities=False,
                 seed=self._seed(), device=self.executor.devices[0],
@@ -416,6 +419,7 @@ class RRT:
                 stop: Optional[Callable[[Optional[Node]], bool]] = None) -> tuple["Node", bool]:
         """The RRT-Connect CONNECT operator: extend repeatedly toward ``q_target`` until it is reached, progress
         stalls, or ``stop(new_node)`` returns True (used by ``rrt_connect`` for the join test and the budget).
+        ``stop`` is also called with ``None`` before each extension (a budget check) and so must accept ``None``.
 
         Each step continues from the **best** node so far (closest to the target), not from the last one, and the
         run ends after ``patience`` steps without a new best.  Thermal segments move away from the target about as
@@ -539,6 +543,10 @@ def rrt_connect(
     ``target_mode`` and ``partner_bias`` choose how explore targets are drawn (:meth:`RRT.pick`).  With a
     10-D descriptor and 2 trials no target rule worked on F- + NH2Cl / PM6 (2 joins in 160 runs); 12 trials joined in
     10 of 10 but 20 kcal/mol and more above the saddle.  Keep ``cv_fn`` to a few slow coordinates.
+
+    Expansions whose swarm or runner is non-finite are quarantined and counted in ``RRTResult.n_diverged``;
+    ``max_consecutive_diverged`` such expansions in a row raise ``RuntimeError`` (``None`` never raises).  A
+    non-finite CV or coordinates at either root raises ``ValueError``.
 
     The search stops at ``max_calls`` force calls (and at ``max_iter`` iterations if given).  ``join_barrier`` is
     in the units of ``energy_fn``.  Returns the joined start -> goal path with the join described in the result.

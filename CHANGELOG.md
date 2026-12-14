@@ -88,7 +88,7 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     `extend()` then returns `None` (force calls still counted, no step recorded); `connect()`, `build()` and
     `rrt_connect()` treat that as a stall or skipped iteration. A `RuntimeError` is raised only after
     `max_consecutive_diverged` (default 10, `None` = never) such expansions in a row. Counts are in
-    `RRTResult.n_diverged`. Handles are released exactly once, also when the engine or `cv_fn` raises.
+    `RRTResult.n_diverged`. Handles are released exactly once on the normal and quarantine paths and when `cv_fn` or the runner raises; with a real parallel executor, sibling segments already finished inside `executor.map` may not be released if another worker raises.
 - **Seeding and robustness review fixes.** The OpenMM CLI now seeds the primary
   Langevin integrator (`build_simulation(seed=...)`) when `reproducible_md` is on and a
   seed is given, so a one-worker run is reproducible. Every Context seed (primary and
