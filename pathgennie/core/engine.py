@@ -107,3 +107,17 @@ class Engine(Protocol):
 #   create_handle(coords, box=None) -> Handle
 #       As above, restoring ``box`` for the new handle (checkpoint resume of a
 #       constant-pressure run would otherwise restart in the starting box).
+#
+#   run_until(handle, max_steps, stop_fn, *, check_every=10, randomize_velocities=False,
+#             seed, device=None, save_subframes=False, subframe_stride=None)
+#       -> (new_handle, steps_run, stopped, subframes | None)
+#       Variable-length segment: integrate in chunks of ``check_every`` steps and
+#       evaluate ``stop_fn(coords)`` (``(n_atoms, 3)`` in Å, returns bool) after each
+#       chunk; the returned handle is the state at the chunk where it fired (or at
+#       ``max_steps``). Implemented by the OpenMM backend; used by swarm runners
+#       (first-exit / Fleming-Viot style) that need early stopping.
+#
+#   set_global_parameters(**params) -> None
+#       Set engine/Context global parameters (e.g. a bias-force strength) applied
+#       before every subsequent segment. The parameter must already exist on a Force
+#       of the System before the engine's Context pool is built (OpenMM backend).
