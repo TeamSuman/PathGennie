@@ -18,7 +18,7 @@ start = engine.create_state((-1.174, 1.477))           # basin A
 xy = lambda c: np.array([c[0, 0], c[0, 1]])
 
 rrt = RRT(engine, xy, lower=[-2, -2], upper=[2, 2],
-          tau1=5, tau2=10, n_expand=8, sigma=0.05, goal_bias=0.2,
+          tau1=10, tau2=5, n_expand=8, sigma=0.05, goal_bias=0.2,
           executor=SerialExecutor(), seed=0)
 result = rrt.build(start, target_cv=[1.124, -1.485], max_iter=300, goal_tol=0.5)
 
@@ -39,8 +39,8 @@ from pathgennie.search.rrt import rrt_connect
 goal = engine.create_state((1.124, -1.485))            # basin B
 result = rrt_connect(engine, xy, start, goal,
                      lower=[-2, -2], upper=[2, 2],
-                     tau1=5, tau2=10, n_expand=8, sigma=0.05,
-                     executor=SerialExecutor(), seed=2, max_iter=300, connect_tol=0.6)
+                     x_fn=xy,                 # the join is tested in the full configuration
+                     executor=SerialExecutor(), seed=2, max_calls=200_000)
 print("linked:", result.success, " joined path length:", len(result.path))
 ```
 
@@ -50,7 +50,8 @@ print("linked:", result.success, " joined path length:", len(result.path))
   bound the random-target box.
 - Pass a `ThreadDevicePool` as `executor=` to run each expansion's swarm across
   GPUs.
-- Increase `goal_bias` to pull harder toward the target; raise `n_expand` for a
-  wider swarm per node.
+- Increase `goal_bias` to pull harder toward the target. More trials per node (`n_expand`) bought heat,
+  not speed, in the stress test of 27 Nov 2026; 1 to 2 is the default range for `rrt_connect`.
+- `result.calls` is the cost in force calls; `max_calls` is the budget.
 
 See [non-linear-search.md](../non-linear-search.md) for the algorithm details.
