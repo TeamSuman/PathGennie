@@ -197,10 +197,18 @@ def parse_prmtop(path: str | Path) -> dict[str, object]:
     residue_pointers = [int(value) for line in residue_pointer_lines for value in line.split()]
     masses = np.asarray([float(value) for line in mass_lines for value in line.split()], dtype=float)
     box_lengths = None
+    box_vectors = None
     try:
         box_values = [float(value) for line in read_prmtop_flag(path, "BOX_DIMENSIONS") for value in line.split()]
         if len(box_values) >= 4:
             box_lengths = np.asarray(box_values[1:4], dtype=float)
+            beta = box_values[0]
+            # BOX_DIMENSIONS is ``beta a b c``; AMBER uses the one angle for all three (truncated octahedron:
+            # 109.4712 degrees), so keeping only a, b, c would write a 90/90/90 cell of the wrong volume.
+            if abs(beta - 90.0) > 1e-3 and 0.0 < beta < 180.0 and np.all(box_lengths > 0.0):
+                from pathgennie.core.box import box_from_lengths_angles
+
+                box_vectors = box_from_lengths_angles(*box_lengths, beta, beta, beta)
     except KeyError:
         box_lengths = None
 
@@ -234,6 +242,7 @@ def parse_prmtop(path: str | Path) -> dict[str, object]:
         "atom_residue_numbers": atom_residue_numbers,
         "masses": masses,
         "box_lengths": box_lengths,
+        "box_vectors": box_vectors,
         "residue_indices": residue_indices,
         "molecule_indices": molecule_indices,
     }
@@ -373,10 +382,13 @@ def unitcell_dimensions(topology_info: dict[str, object]) -> "np.ndarray | None"
     box_vectors = topology_info.get("box_vectors")
     if box_vectors is not None:
         vectors = np.asarray(box_vectors, dtype=float)
-        if vectors.shape == (3, 3) and np.all(np.linalg.norm(vectors, axis=1) > 0.0):
-            from MDAnalysis.lib.mdamath import triclinic_box
+        lengths = np.linalg.norm(vectors, axis=1) if vectors.shape == (3, 3) else None
+        # A degenerate cell (zero volume: coplanar or repeated vectors) has no valid angles; use box_lengths.
+        if (lengths is not None and np.all(np.isfinite(vectors)) and np.all(lengths > 0.0)
+                and abs(np.linalg.det(vectors)) > 1e-6 * float(np.prod(lengths))):
+            from pathgennie.core.box import lengths_angles
 
-            return np.asarray(triclinic_box(*vectors), dtype=np.float32)
+            return np.asarray(lengths_angles(vectors), dtype=np.float32)
 
     box_lengths = topology_info.get("box_lengths")
     if box_lengths is not None:

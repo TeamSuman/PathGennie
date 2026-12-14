@@ -328,3 +328,38 @@ def test_write_native_trajectory_orthorhombic_fallback_unchanged(tmp_path):
     u.load_new(str(out))
     for ts in u.trajectory:
         np.testing.assert_allclose(ts.dimensions, [30.0, 40.0, 50.0, 90.0, 90.0, 90.0], rtol=1e-4)
+
+
+def _prmtop_with_box(tmp_path, values):
+    lines = PRMTOP.read_text().splitlines()
+    i = next(k for k, l in enumerate(lines) if l.strip() == "%FLAG BOX_DIMENSIONS")
+    lines[i + 2] = "".join(f"{v:16.8E}" for v in values)
+    out = tmp_path / "boxed.prmtop"
+    out.write_text("\n".join(lines) + "\n")
+    return out
+
+
+def test_prmtop_truncated_octahedron_keeps_beta_in_box_vectors(tmp_path):
+    """BOX_DIMENSIONS is ``beta a b c``; dropping beta wrote a 90/90/90 cell for a truncated octahedron."""
+    from pathgennie.backends.amber.utils import unitcell_dimensions
+
+    info = parse_prmtop(_prmtop_with_box(tmp_path, [109.4712190, 60.0, 60.0, 60.0]))
+    np.testing.assert_allclose(info["box_lengths"], [60.0, 60.0, 60.0])
+    assert info["box_vectors"] is not None
+    pytest.importorskip("MDAnalysis")
+    np.testing.assert_allclose(unitcell_dimensions(info), [60, 60, 60, 109.4712, 109.4712, 109.4712], atol=1e-3)
+    # an orthorhombic box (beta = 90) carries no vectors and keeps the old behaviour
+    ortho = parse_prmtop(_prmtop_with_box(tmp_path, [90.0, 40.0, 50.0, 60.0]))
+    assert ortho["box_vectors"] is None
+    np.testing.assert_allclose(ortho["box_lengths"], [40.0, 50.0, 60.0])
+    assert parse_prmtop(PRMTOP)["box_vectors"] is None            # the fixture is a 90-degree box
+
+
+def test_unitcell_dimensions_rejects_a_zero_volume_cell():
+    from pathgennie.backends.amber.utils import unitcell_dimensions
+
+    flat = [[10.0, 0.0, 0.0], [5.0, 8.0, 0.0], [2.0, 3.0, 0.0]]          # coplanar: volume 0
+    dims = unitcell_dimensions({"box_vectors": flat, "box_lengths": [10.0, 9.0, 3.6]})
+    np.testing.assert_allclose(dims, [10.0, 9.0, 3.6, 90.0, 90.0, 90.0], rtol=1e-6)
+    nan_box = [[np.nan, 0, 0], [0, 1, 0], [0, 0, 1]]
+    assert unitcell_dimensions({"box_vectors": nan_box, "box_lengths": [1.0, 1.0, 1.0]})[3] == 90.0
