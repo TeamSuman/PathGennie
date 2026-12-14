@@ -18,7 +18,8 @@ import numpy as np
 
 from pathgennie.core.box import FrameCoords, call_with_box
 from pathgennie.core.cyclelog import build_cycle_logger
-from pathgennie.core.driver import PathGennieDriver, scheme_options
+from pathgennie.core.stopsignal import run_with_stop_signal, stop_on_signal
+from pathgennie.core.driver import PathGennieDriver, output_options, scheme_options
 from pathgennie.core.parallel import ThreadDevicePool
 from pathgennie.core.progress import DEFAULT_ESCAPE_METRIC, EscapeMetric, TargetMetric
 from pathgennie.core.strategy import resolve_profile
@@ -34,13 +35,15 @@ from .utils import (
     read_rst7_box,
     read_rst7_coords,
     resolve_case_path,
+    atomic_write,
+    make_output_flusher,
     wrap_frames_pbc,
     write_metrics_csv,
     write_trajectory,
 )
 
 
-def run(case_dir: Path, config_name: str = "input.yaml") -> None:
+def _run(case_dir: Path, config_name: str, stop, stack) -> None:
     case_dir = case_dir.resolve()
     os.chdir(case_dir)
     cfg_model = load_config(case_dir / config_name)
@@ -181,6 +184,22 @@ def run(case_dir: Path, config_name: str = "input.yaml") -> None:
                 f"Set 'overwrite: true' in pathgennie config to overwrite, or remove existing files."
             )
 
+    # Physical time between saved frames: each saved cycle spans tau1 + tau2
+    # integrator steps, and frames are kept every save_freq cycles.
+    timestep_ps = float(mdin_controls.get("dt", 0.002))
+    save_freq = int(pg_cfg.get("save_freq", 10))
+    if pg_cfg.get("save_subframes", False):
+        trajectory_dt = pg_cfg.get("subframe_stride", 1) * timestep_ps
+    else:
+        trajectory_dt = save_freq * (pg_cfg["tau1_steps"] + pg_cfg["tau2_steps"]) * timestep_ps
+    wrap_pbc = bool(cfg.get("output", {}).get("wrap_pbc", False))
+    restart_name = cfg.get("output", {}).get("restart", "restart.rst7")
+    restart_path = output_dir / restart_name if restart_name else None
+
+    # Opt-in (pathgennie.stop_signal): the handler only sets a flag the driver checks
+    # between cycles; the run then finalises normally and exits 128+signum at the end.
+    stack.enter_context(stop_on_signal(pg_cfg.get("stop_signal"), stop))
+
     driver = PathGennieDriver(
         engine, progress, convergence,
         executor=executor,
@@ -193,6 +212,11 @@ def run(case_dir: Path, config_name: str = "input.yaml") -> None:
         subframe_stride=pg_cfg.get("subframe_stride", 1),
         checkpoint_freq=pg_cfg.get("checkpoint_freq", 0),
         **scheme_options(pg_cfg),
+        **output_options(
+            pg_cfg, restart_path=restart_path, stop_event=stop.event,
+            flush_fn=make_output_flusher(trajectory_path, metrics_path, topology_info,
+                                         dt=trajectory_dt, wrap_pbc=wrap_pbc),
+        ),
         cycle_logger=build_cycle_logger(
             cfg, output_dir, lambda m, f: load_function(case_dir, m, f),
             append=is_resuming, enrich=lambda a: enrich_args(a, topology_info),
@@ -211,27 +235,27 @@ def run(case_dir: Path, config_name: str = "input.yaml") -> None:
         checkpoint_path=checkpoint_path,
         checkpoint_freq=pg_cfg.get("checkpoint_freq", 0),
     )
+    stop.stopped_early = driver.stopped_early
     seed_handles = None
     if downstream:
         traj, metrics, seed_handles = result
     else:
         traj, metrics = result
 
-    if cfg.get("output", {}).get("wrap_pbc", False):
-        traj = wrap_frames_pbc(traj, topology_info)
-    # Physical time between saved frames: each saved cycle spans tau1 + tau2
-    # integrator steps, and frames are kept every save_freq cycles.
-    timestep_ps = float(mdin_controls.get("dt", 0.002))
-    save_freq = int(pg_cfg.get("save_freq", 10))
-    if pg_cfg.get("save_subframes", False):
-        trajectory_dt = pg_cfg.get("subframe_stride", 1) * timestep_ps
+    # A stop before the first cycle completed leaves no frames to write.
+    if len(traj) > 0:
+        if wrap_pbc:
+            traj = wrap_frames_pbc(traj, topology_info)
+        atomic_write(trajectory_path,
+                     lambda t: write_trajectory(t, topology_info, traj, dt=trajectory_dt))
     else:
-        trajectory_dt = save_freq * (pg_cfg["tau1_steps"] + pg_cfg["tau2_steps"]) * timestep_ps
-    write_trajectory(trajectory_path, topology_info, traj, dt=trajectory_dt)
-    write_metrics_csv(metrics_path, metrics)
+        print("No cycle completed: no trajectory written")
+    atomic_write(metrics_path, lambda t: write_metrics_csv(t, metrics))
 
     # Optional downstream enhanced-sampling stage (uses scratch, so before cleanup).
-    if downstream:
+    if downstream and stop.cut_short:
+        print("Stopped by signal: skipping the downstream stage")
+    elif downstream:
         from pathgennie.sampling.runner import make_scalar_cv, run_downstream
         stage_cfg = dict(cfg.get(downstream, {}))
         component = stage_cfg.pop("cv_component", 0)
@@ -248,6 +272,10 @@ def run(case_dir: Path, config_name: str = "input.yaml") -> None:
     print(f"Metric samples: {len(metrics)}")
     print(f"Reactive path: {trajectory_path}")
     print(f"Metrics: {metrics_path}")
+
+
+def run(case_dir: Path, config_name: str = "input.yaml") -> None:
+    run_with_stop_signal(_run, case_dir, config_name)
 
 
 def main() -> None:

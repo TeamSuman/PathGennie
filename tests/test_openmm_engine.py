@@ -233,3 +233,105 @@ def test_pathgenniemd_single_listed_device_is_single_card_path():
         convergence_fn=lambda c, **k: False, temperature=300.0, devices=[0],
     )
     assert runner.devices is None and runner.device == 0
+
+
+# --------------------------------------------------------------------------- #
+# PG-007: seeded trials must reuse the Context (no per-trial rebuild)
+# --------------------------------------------------------------------------- #
+
+def _build_reference_simulation(integrator="langevin", noise_seed=7):
+    system = System()
+    for _ in range(3):
+        system.addParticle(12.0 * unit.amu)
+    force = CustomExternalForce("0.5*k*(x*x + y*y + z*z)")
+    force.addGlobalParameter("k", 10.0)
+    for i in range(3):
+        force.addParticle(i, [])
+    system.addForce(force)
+    topology = Topology()
+    residue = topology.addResidue("X", topology.addChain())
+    for _ in range(3):
+        topology.addAtom("C", None, residue)
+    if integrator == "verlet":
+        integ = VerletIntegrator(0.002 * unit.picoseconds)
+    else:
+        integ = LangevinMiddleIntegrator(300.0 * unit.kelvin, 1.0 / unit.picosecond,
+                                         0.002 * unit.picoseconds)
+        integ.setRandomNumberSeed(noise_seed)
+    return Simulation(topology, system, integ, Platform.getPlatformByName("Reference"))
+
+
+@pytest.mark.parametrize("integrator", ["verlet", "langevin"])
+def test_seeded_trials_reuse_context_and_are_reproducible(integrator, monkeypatch):
+    import pathgennie.backends.openmm.engine as eng_mod
+
+    built = []
+    real_context = eng_mod.Context
+
+    def counting_context(*a, **k):
+        built.append(1)
+        return real_context(*a, **k)
+
+    reinit_calls = []
+    real_reinit = openmm.Context.reinitialize
+
+    def spy_reinit(self, *a, **k):
+        reinit_calls.append(1)
+        return real_reinit(self, *a, **k)
+
+    monkeypatch.setattr(eng_mod, "Context", counting_context)
+    monkeypatch.setattr(openmm.Context, "reinitialize", spy_reinit)
+
+    def run(seeds):
+        sim = _build_reference_simulation(integrator)
+        engine = OpenMMEngine(sim, temperature=300.0, reproducible=True, seed=11)
+        h0 = engine.create_state(_positions(3))
+        n_before, r_before = len(built), len(reinit_calls)
+        out = [engine.get_coords(engine.run_segment(engine.clone_anchor(h0), 10,
+                                                    randomize_velocities=True, seed=s))
+               for s in seeds]
+        # Many seeded trials: no Context was constructed or reinitialised.
+        assert len(built) == n_before and len(reinit_calls) == r_before
+        return out
+
+    a = run([1, 2, 3, 1])
+    b = run([1, 2, 3, 1])
+    for x, y in zip(a, b):
+        np.testing.assert_allclose(x, y)             # same seed -> same trajectory
+    assert not np.allclose(a[0], a[1])               # distinct seeds -> distinct trials
+    assert not np.allclose(a[1], a[2])
+    if integrator == "verlet":
+        np.testing.assert_allclose(a[0], a[3])       # pure function of (state, seed)
+
+
+def _clone_seeds(engine):
+    return [c.getIntegrator().getRandomNumberSeed() for c in engine._contexts]
+
+
+def test_clone_seeds_distinct_and_deterministic_single_device():
+    def seeds():
+        e = OpenMMEngine(_build_reference_simulation("langevin"), temperature=300.0,
+                         n_workers=2, reproducible=True, seed=11)
+        return _clone_seeds(e)[1:]  # [0] is the user's own Context
+    a, b = seeds(), seeds()
+    assert a == b
+    assert len(set(a)) == len(a) and 0 not in a
+
+
+def test_clone_seeds_do_not_collide_across_device_pools():
+    # On Reference the device index is only a label; each device builds its own
+    # pool, and the clone seed must come from a global counter.
+    e = OpenMMEngine(_build_reference_simulation("langevin"), temperature=300.0,
+                     n_workers=2, devices=[0, 1], reproducible=True, seed=11)
+    seeds = _clone_seeds(e)
+    assert len(seeds) == 4 and len(set(seeds)) == 4
+    e2 = OpenMMEngine(_build_reference_simulation("langevin"), temperature=300.0,
+                      n_workers=2, devices=[0, 1], reproducible=True, seed=11)
+    assert _clone_seeds(e2) == seeds
+
+
+def test_clone_seed_is_random_when_not_reproducible_even_if_user_seeded():
+    sim = _build_reference_simulation("langevin")  # user integrator has a nonzero seed
+    assert sim.integrator.getRandomNumberSeed() != 0
+    e = OpenMMEngine(sim, temperature=300.0, n_workers=3, reproducible=False)
+    assert all(s == 0 for s in _clone_seeds(e)[1:])

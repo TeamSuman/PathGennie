@@ -42,12 +42,22 @@ is reproducible regardless of which pooled Context executes a segment (the State
 fully determines it).
 
 A *stochastic* integrator needs more care. Its RNG stream is created together with
-the Context, so ``integrator.setRandomNumberSeed()`` alone has no effect on an
-already-built Context — two runs with an identical seed were measured diverging
-from the very first cycle. Passing ``reproducible=True`` makes the engine
-reinitialise the Context (preserving state) after re-seeding, which does control
-the noise stream. That costs a reinitialise per segment, so it is opt-in and is
-enabled automatically only when the case supplies a ``seed``.
+the Context, and OpenMM offers no way to re-seed it afterwards:
+``integrator.setRandomNumberSeed()`` on a live Context has no effect, and
+``Context.reinitialize(preserveState=True)`` restores the stream from the checkpoint
+(and costs ~0.3 s on CUDA, which made seeded runs ~10x slower than unseeded ones).
+The engine therefore never rebuilds or reinitialises a Context per segment. Instead
+every trial's *velocities* are drawn from the trial's seed
+(``setVelocitiesToTemperature(T, seed)``), and, with ``reproducible=True``, every
+*cloned* pool Context gets a deterministic thermostat seed at construction, derived
+by :func:`derive_context_seed` (a ``SeedSequence`` of ``(seed, index)``, so replicas
+with consecutive master seeds do not share thermostat streams). With
+``reproducible=True`` but no ``seed`` the clones are seeded randomly (0). The thermostat noise of a trial is then a function of which pooled
+Context ran it and of that Context's history, so it is exactly reproducible only
+with a single worker; the primary Simulation Context keeps whatever seed its
+integrator was built with (the CLI seeds it with ``derive_context_seed(seed, 0)`` when
+building the Simulation). Deterministic integrators (Verlet) are fully
+reproducible regardless.
 """
 
 from __future__ import annotations
@@ -157,6 +167,17 @@ def resolve_worker_count(requested, device: Optional[int] = None) -> int:
     return max(1, int(requested))
 
 
+def derive_context_seed(seed: int, index: int) -> int:
+    """Deterministic OpenMM integrator seed for Context ``index`` (0 = primary).
+
+    Uses ``SeedSequence([seed, index])`` so consecutive master seeds give
+    unrelated streams (``seed + index`` would make seed s / clone 1 collide with
+    seed s+1 / the primary). Result is in ``[1, 2**31 - 2]`` (0 means "random").
+    """
+    state = np.random.SeedSequence([int(seed) & 0xFFFFFFFF, int(index)]).generate_state(1)[0]
+    return int(state) % (2**31 - 1) or 1
+
+
 class OpenMMEngine:
     def __init__(
         self,
@@ -169,18 +190,24 @@ class OpenMMEngine:
         mem_safety: float = 0.15,
         verbose: bool = False,
         reproducible: bool = False,
+        seed: Optional[int] = None,
     ):
         """``n_workers`` is per device. ``devices`` (two or more logical GPU indices)
         enables one Context pool per device; otherwise ``device`` names the single
         card (``None``: wherever the Simulation's Context lives)."""
         self.sim = simulation
-        # Re-seed the integrator per segment (needs a Context reinitialise).
-        # Only meaningful when the case asked for a reproducible run.
+        # Seeds the thermostat of each *cloned* Context once, at construction (see
+        # the module docstring). Never triggers a per-segment Context rebuild.
         self.reproducible = bool(reproducible)
+        self.noise_seed = seed
+        self._clone_counter = 0  # global across all device pools -> distinct clone seeds
         self.temperature = temperature * unit.kelvin  # type: ignore
         self._cache: Dict[int, State] = {}
         self._next_id = 0
         self._lock = threading.Lock()
+        # Total MD steps run through run_segment and run_until (= force evaluations,
+        # one per step).
+        self.steps_run = 0
         # Context global parameters (e.g. a bias strength) applied before every
         # segment; see set_global_parameters.
         self._global_params: Dict[str, float] = {}
@@ -247,6 +274,13 @@ class OpenMMEngine:
         primary Context's device. On CPU/Reference ``device`` is only a label."""
         # A Context owns its integrator, so each clone needs a fresh copy.
         integrator = XmlSerializer.deserialize(XmlSerializer.serialize(self.sim.integrator))
+        if hasattr(integrator, "setRandomNumberSeed"):
+            self._clone_counter += 1
+            seed = 0  # 0 = OpenMM picks a fresh random seed per clone
+            if self.reproducible and self.noise_seed is not None:
+                # index 0 is the primary Context; clones are 1, 2, ... (global counter)
+                seed = derive_context_seed(self.noise_seed, self._clone_counter)
+            integrator.setRandomNumberSeed(seed)
         platform = self.sim.context.getPlatform()
         props = {}
         key = self._device_key(platform)
@@ -315,26 +349,15 @@ class OpenMMEngine:
 
     def _prepare_context(self, ctx: Context, state: State, seed: int,
                          randomize_velocities: bool):
-        """Load ``state`` into a pooled Context, apply pending global parameters, seed
-        the integrator and (optionally) redraw velocities. Returns the integrator."""
+        """Load ``state`` into a pooled Context, apply pending global parameters and
+        (optionally) redraw velocities. Returns the integrator.
+
+        The Context and its thermostat RNG are reused, never reseeded or rebuilt
+        here: each Context is seeded once, at construction (see the module
+        docstring). Per-trial randomness comes from the seeded velocity draw only.
+        """
         ctx.setState(state)
         integrator = ctx.getIntegrator()
-        seeded = False
-        try:
-            integrator.setRandomNumberSeed(int(seed))
-            seeded = True
-        except AttributeError:  # integrator without an RNG (e.g. Verlet)
-            pass
-        if seeded and self.reproducible:
-            # A stochastic integrator's RNG stream is created together with the
-            # Context, so changing the seed afterwards has no effect until the
-            # Context is reinitialised. Without this a "seeded" run is NOT
-            # reproducible on Langevin dynamics: two runs with an identical seed
-            # were measured diverging from the very first cycle. reinitialize()
-            # is costly, so it is opt-in via `reproducible` (set when the case
-            # supplies a seed) rather than paid on every segment by default.
-            ctx.reinitialize(preserveState=True)
-        # Applied after any reinitialize so a parameter can never be reset by it.
         with self._lock:
             params = dict(self._global_params)
         for name, value in params.items():
@@ -392,9 +415,9 @@ class OpenMMEngine:
             state = self._cache[handle]
         pool = self._pools.get(device, self._pool)
         ctx = pool.get()
+        done = 0
         try:
             integrator = self._prepare_context(ctx, state, seed, randomize_velocities)
-            done = 0
             stopped = False
             subframes: list[np.ndarray] = []
             since_frame = 0
@@ -414,6 +437,8 @@ class OpenMMEngine:
             new_state = ctx.getState(getPositions=True, getVelocities=True)
         finally:
             pool.put(ctx)
+            with self._lock:
+                self.steps_run += int(done)
         return self._store(new_state), done, stopped, (np.array(subframes, dtype=np.float32) if save_subframes else None)
 
     def run_segment(
@@ -430,6 +455,7 @@ class OpenMMEngine:
         assert isinstance(handle, int)
         with self._lock:
             state = self._cache[handle]
+            self.steps_run += int(n_steps)
         pool = self._pools.get(device, self._pool)
         ctx = pool.get()
         try:
@@ -499,3 +525,42 @@ class OpenMMEngine:
         ctx.setPositions(positions)
         ctx.setVelocitiesToTemperature(self.temperature)
         return self._store(ctx.getState(getPositions=True, getVelocities=True))
+
+    # -- restart files (PG-022) ---------------------------------------------
+    def write_restart(self, handle: Handle, path) -> None:
+        """Write the stored State (positions, velocities, box) as an OpenMM XML file.
+
+        Atomic (temp file + rename) so a kill mid-write cannot corrupt an earlier
+        restart file. Round-trips exactly through :meth:`load_state`.
+        """
+        import os
+        from pathlib import Path
+
+        from openmm import XmlSerializer
+
+        assert isinstance(handle, int)
+        with self._lock:
+            state = self._cache[handle]
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(XmlSerializer.serialize(state), encoding="utf-8")
+        os.replace(tmp, path)
+
+    def load_state(self, path) -> int:
+        """Load an XML State written by :meth:`write_restart`; return a handle.
+
+        Positions, velocities and box are restored as written (no velocity
+        re-draw). Raises ``ValueError`` if the atom count does not match the System.
+        """
+        from pathlib import Path
+
+        from openmm import XmlSerializer
+
+        state = XmlSerializer.deserialize(Path(path).read_text(encoding="utf-8"))
+        n = self.sim.system.getNumParticles()
+        if state.getPositions().__len__() != n:
+            raise ValueError(
+                f"restart state {path} has {len(state.getPositions())} atoms, "
+                f"but the System has {n}")
+        return self._store(state)

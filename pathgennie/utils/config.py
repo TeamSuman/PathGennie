@@ -47,8 +47,8 @@ class PathGennieConfig(BaseModel):
     sigma: Optional[float] = Field(None, gt=0, description="Selection softness (>0)")
     seed: Optional[int] = Field(None, description="Master RNG seed for reproducibility")
     reproducible_md: Optional[bool] = Field(
-        None, description="OpenMM: also make the Langevin noise reproducible (Context reinitialise per "
-                          "segment, slow). Default: true when seed is set. false = seed the driver only")
+        None, description="OpenMM: also seed the pooled Contexts' Langevin noise (once, at construction; "
+                          "no per-segment Context rebuild). Default: true when seed is set")
 
     # Trial scheme: N parallel samplers + softmax, or serial probing until accepted.
     scheme: Optional[Literal["parallel", "serial"]] = Field(
@@ -99,6 +99,21 @@ class PathGennieConfig(BaseModel):
         description="Save a full restart checkpoint every N cycles (0 = disabled). "
                     "Typically much larger than save_freq."
     )
+    save_at: Optional[Literal["start", "end", "final"]] = Field(
+        None, description="Which cycles are saved every save_freq (default start). start: cycles 0, N, 2N, ...; "
+                          "end: N-1, 2N-1, ... (end of each block of N); final: no periodic frames. "
+                          "The final frame is always saved, without duplicating one already saved")
+    flush_freq: Optional[int] = Field(
+        None, ge=0,
+        description="Flush restart file, trajectory and metrics to disk every N completed cycles (default 100; 0 = no cycle trigger). Each flush rewrites all frames: raise it for very large trajectories")
+    flush_interval_s: Optional[float] = Field(
+        None, ge=0,
+        description="Also flush when this many seconds passed since the last flush (default 900; 0 = no time trigger). Either trigger flushes; both 0 = flush only on interruption/at the end")
+    stop_signal: Optional[str] = Field(
+        None, description="CLI only: signal name (e.g. TERM, USR1) that makes the run finish the current cycle, "
+                          "write its final state and exit with 128+signum. Default null = no handler installed")
+    restart_from: Optional[str] = Field(
+        None, description="OpenMM: start from this XML State (positions, velocities, box) written by a previous run")
     overwrite: Optional[bool] = Field(
         None,
         description="Allow overwriting existing output files. "

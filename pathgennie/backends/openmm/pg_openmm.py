@@ -29,7 +29,8 @@ from openmm import LangevinMiddleIntegrator, Platform, unit
 from openmm.app import PME, AmberInpcrdFile, AmberPrmtopFile, HBonds, Simulation
 
 from pathgennie.core.cyclelog import build_cycle_logger
-from pathgennie.core.driver import scheme_options
+from pathgennie.core.stopsignal import run_with_stop_signal, stop_on_signal
+from pathgennie.core.driver import check_restart_from, output_options, scheme_options
 from pathgennie.core.box import FrameCoords, call_with_box
 from pathgennie.backends.amber.utils import (
     enrich_args,
@@ -38,6 +39,8 @@ from pathgennie.backends.amber.utils import (
     read_rst7_box,
     read_rst7_coords,
     resolve_case_path,
+    atomic_write,
+    make_output_flusher,
     wrap_frames_pbc,
     write_metrics_csv,
     write_trajectory,
@@ -54,6 +57,7 @@ from pathgennie.core.progress import DEFAULT_ESCAPE_METRIC
 from pathgennie.core.strategy import resolve_profile
 from pathgennie.utils.config import load_config
 
+from .engine import derive_context_seed
 from .pg_omm import PathGennieMD
 
 
@@ -66,7 +70,12 @@ def build_simulation(
     friction_per_ps: float,
     platform_name: str = "CPU",
     plumed_file: str | None = None,
+    seed: int | None = None,
 ) -> Simulation:
+    """Build the primary Simulation. ``seed`` (when not ``None``) seeds the
+    Langevin integrator with ``derive_context_seed(seed, 0)`` before the Context
+    is created, so a one-worker run is reproducible (OpenMM cannot re-seed a live
+    Context)."""
     if prmtop_path.suffix in {".top", ".itp"} or inpcrd_path.suffix == ".gro":
         gro = GromacsGroFile(str(inpcrd_path))
         top = GromacsTopFile(
@@ -101,6 +110,8 @@ def build_simulation(
         friction_per_ps / unit.picosecond,  # type: ignore
         timestep_ps * unit.picoseconds,  # type: ignore
     )
+    if seed is not None:
+        integrator.setRandomNumberSeed(derive_context_seed(seed, 0))
     platform = Platform.getPlatformByName(platform_name)
     simulation = Simulation(top.topology, system, integrator, platform)
     simulation.context.setPositions(positions)
@@ -109,7 +120,7 @@ def build_simulation(
     return simulation
 
 
-def run(case_dir: Path, config_name: str = "input.yaml") -> None:
+def _run(case_dir: Path, config_name: str, stop, stack) -> None:
     case_dir = case_dir.resolve()
     os.chdir(case_dir)
     cfg_model = load_config(case_dir / config_name)
@@ -176,6 +187,12 @@ def run(case_dir: Path, config_name: str = "input.yaml") -> None:
         if target_projection.ndim == 0:
             target_projection = target_projection.reshape(1)
 
+    # Seed the primary integrator only when the run is reproducible (default: a seed is set).
+    reproducible_md = pg_cfg.get("reproducible_md")
+    if reproducible_md is None:
+        reproducible_md = pg_cfg.get("seed") is not None
+    primary_seed = pg_cfg.get("seed") if reproducible_md else None
+
     system_file = cfg.get("system", {}).get("system_file")
     if system_file is not None:
         system_file_path = resolve_case_path(case_dir, system_file)
@@ -205,6 +222,8 @@ def run(case_dir: Path, config_name: str = "input.yaml") -> None:
                 pressure=float(md_cfg.get("pressure", 1.0))
             )
             
+            if primary_seed is not None and hasattr(integrator, "setRandomNumberSeed"):
+                integrator.setRandomNumberSeed(derive_context_seed(primary_seed, 0))
             platform_name = openmm_cfg.get("platform", "CUDA")
             platform = Platform.getPlatformByName(platform_name)
             simulation = Simulation(top.topology, system, integrator, platform)
@@ -223,9 +242,21 @@ def run(case_dir: Path, config_name: str = "input.yaml") -> None:
             friction_per_ps=float(md_cfg.get("friction_per_ps", 1.0)),
             platform_name=openmm_cfg.get("platform", "CUDA"),
             plumed_file=md_cfg.get("plumed_file", None),
+            seed=primary_seed,
         )
 
+    restart_from = pg_cfg.get("restart_from")
+    restart_state_path = resolve_case_path(case_dir, restart_from) if restart_from else None
+    if restart_state_path is not None and not restart_state_path.exists():
+        raise FileNotFoundError(f"pathgennie.restart_from not found: {restart_state_path}")
+    restart_name = cfg.get("output", {}).get("restart", "restart.xml")
+    restart_path = output_dir / restart_name if restart_name else None
+    check_restart_from(restart_state_path, restart_path)
+
     equilibration_steps = int(md_cfg.get("equilibration_steps", 0))
+    if restart_state_path is not None and equilibration_steps > 0:
+        print("restart_from is set: skipping equilibration (the restart state is used as-is)")
+        equilibration_steps = 0
     if equilibration_steps > 0:
         print(f"Running {equilibration_steps} equilibration steps...")
         from openmm.app import StateDataReporter
@@ -274,6 +305,19 @@ def run(case_dir: Path, config_name: str = "input.yaml") -> None:
                 f"Set 'overwrite: true' in pathgennie config to overwrite, or remove existing files."
             )
 
+    # Physical time between saved frames: each saved cycle spans tau1 + tau2
+    # integrator steps, and frames are kept every save_freq cycles.
+    save_freq = int(pg_cfg.get("save_freq", 1))
+    if pg_cfg.get("save_subframes", False):
+        trajectory_dt = pg_cfg.get("subframe_stride", 1) * timestep_ps
+    else:
+        trajectory_dt = save_freq * (pg_cfg["tau1_steps"] + pg_cfg["tau2_steps"]) * timestep_ps
+    wrap_pbc = bool(cfg.get("output", {}).get("wrap_pbc", False))
+
+    # Opt-in (pathgennie.stop_signal): the handler only sets a flag the driver checks
+    # between cycles; the run then finalises normally and exits 128+signum at the end.
+    stack.enter_context(stop_on_signal(pg_cfg.get("stop_signal"), stop))
+
     runner = PathGennieMD(
         simulation=simulation,
         projection_fn=proj_fn,
@@ -298,6 +342,11 @@ def run(case_dir: Path, config_name: str = "input.yaml") -> None:
         reproducible_md=pg_cfg.get("reproducible_md"),
         driver_options=dict(
             **scheme_options(pg_cfg),
+            **output_options(
+                pg_cfg, restart_path=restart_path, stop_event=stop.event,
+                flush_fn=make_output_flusher(trajectory_path, metrics_path, topology_info,
+                                             dt=trajectory_dt, wrap_pbc=wrap_pbc),
+            ),
             cycle_logger=build_cycle_logger(
                 cfg, output_dir, lambda m, f: load_function(case_dir, m, f),
                 append=is_resuming, enrich=lambda a: enrich_args(a, topology_info),
@@ -316,25 +365,27 @@ def run(case_dir: Path, config_name: str = "input.yaml") -> None:
         collect_seeds=bool(downstream),
         checkpoint_path=checkpoint_path,
         checkpoint_freq=pg_cfg.get("checkpoint_freq", 0),
+        restart_state=restart_state_path,
     )
+    stop.stopped_early = runner.driver.stopped_early
     seed_handles = None
     if downstream:
         trajectory, metrics, seed_handles = result
     else:
         trajectory, metrics = result
-    if cfg.get("output", {}).get("wrap_pbc", False):
-        trajectory = wrap_frames_pbc(trajectory, topology_info)
-    # Physical time between saved frames: each saved cycle spans tau1 + tau2
-    # integrator steps, and frames are kept every save_freq cycles.
-    save_freq = int(pg_cfg.get("save_freq", 1))
-    if pg_cfg.get("save_subframes", False):
-        trajectory_dt = pg_cfg.get("subframe_stride", 1) * timestep_ps
+    # A stop before the first cycle completed leaves no frames to write.
+    if len(trajectory) > 0:
+        if wrap_pbc:
+            trajectory = wrap_frames_pbc(trajectory, topology_info)
+        atomic_write(trajectory_path,
+                     lambda t: write_trajectory(t, topology_info, trajectory, dt=trajectory_dt))
     else:
-        trajectory_dt = save_freq * (pg_cfg["tau1_steps"] + pg_cfg["tau2_steps"]) * timestep_ps
-    write_trajectory(trajectory_path, topology_info, trajectory, dt=trajectory_dt)
-    write_metrics_csv(metrics_path, metrics)
+        print("No cycle completed: no trajectory written")
+    atomic_write(metrics_path, lambda t: write_metrics_csv(t, metrics))
 
-    if downstream:
+    if downstream and stop.cut_short:
+        print("Stopped by signal: skipping the downstream stage")
+    elif downstream:
         from pathgennie.sampling.runner import make_scalar_cv, run_downstream
         stage_cfg = dict(cfg.get(downstream, {}))
         component = stage_cfg.pop("cv_component", 0)
@@ -348,6 +399,10 @@ def run(case_dir: Path, config_name: str = "input.yaml") -> None:
     print(f"Metric samples: {len(metrics)}")
     print(f"Reactive path: {trajectory_path}")
     print(f"Metrics: {metrics_path}")
+
+
+def run(case_dir: Path, config_name: str = "input.yaml") -> None:
+    run_with_stop_signal(_run, case_dir, config_name)
 
 
 def main() -> None:

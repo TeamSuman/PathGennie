@@ -34,6 +34,11 @@ log:          { ... }            # optional: streaming cycles.csv / trials.csv
 | `sigma` | float | — | Selection temperature (small = greedy, large = random). |
 | `temperature` | float | 300 | MD temperature (K). |
 | `save_freq` | int | 10 | Save a frame every this many cycles. |
+| `save_at` | `start` \| `end` \| `final` | `start` | Which cycles are saved every `save_freq` (N). `start`: cycles 0, N, 2N, ... (`cycle % N == 0`). `end`: the end of each block of N cycles, i.e. cycles N-1, 2N-1, ... (`(cycle+1) % N == 0`; the last cycle of a run whose length is a multiple of N is saved). `final`: no periodic frames, only the final frame. In every case the **final** state (converged, `max_cycle` reached, stopped or interrupted) is always saved as the last frame, unless it was already saved (by the `start`/`end` grid or by `save_subframes`). The per-cycle progress print (`verbosity`) does not depend on `save_at`. (`freq` and `both` were never released and are rejected.) |
+| `flush_freq` | int | 100 | Every this many completed cycles, rewrite the restart file, `metrics.csv` and the trajectory on disk (atomically); also done on Ctrl-C/error. `0` disables this cycle trigger. Independent of `checkpoint_freq`. The files of a completed run are identical to the end-of-run output. |
+| `flush_interval_s` | float | 900 | Also flush once this many seconds have passed since the last flush, so slow-cycle runs (e.g. walltime-limited jobs) still leave output behind. `0` disables this time trigger. A flush happens when **either** trigger fires. Trade-off: each flush rewrites **all** frames (O(frames)) and the restart file (O(1)); with very large trajectories raise `flush_freq` / `flush_interval_s`, or set both to `0` to write only on interruption and at the end. |
+| `stop_signal` | str \| null | null | CLI only (`pathgennie-openmm`, `pathgennie-amber`, `pathgennie-gromacs`, or `pathgennie openmm|amber|gromacs`): name of a signal (`TERM`, `USR1`, ...) that makes the run finish the **current cycle**, write its final state (restart file, last frame, metrics, trajectory) and exit with status `128 + signum` (only if the run was actually cut short, see below). Null installs no handler. |
+| `restart_from` | path | none | OpenMM: start from an XML State written by a previous run (positions, velocities, box); `initial` coordinates and `equilibration_steps` are then skipped. Chains runs without losing the final state. A checkpoint resume (`checkpoint_path`) takes precedence. It must not be the same file as this run's own `output.restart` (rejected). In `escape` mode, `distance_from_start` is measured from the restart state, not from the first run's start. |
 | `target_projection` | list[float] | — | Required when `mode: target`. |
 | `escape_metric` | `distance_from_start` \| `cv0` | `distance_from_start` | Escape scoring. Shared by all three backends since v1.4; previously OpenMM hardcoded `distance_from_start` while AMBER/GROMACS used `cv0`. |
 | `reject_worse_tau2` | bool | false | Keep the sampler if the runner regresses. |
@@ -41,11 +46,72 @@ log:          { ... }            # optional: streaming cycles.csv / trials.csv
 | **`devices`** | list[int] | none | **v0.2.0** — GPU indices to spread the swarm across. |
 | **`workers_per_device`** | int | 1 | **v0.2.0** — concurrent segments per GPU (replaces `tau1_workers`). |
 | **`seed`** | int | none | **v0.2.0** — master RNG seed (selection + per-segment seeds). |
-| **`reproducible_md`** | bool | `true` if `seed` | OpenMM: also reproduce the Langevin noise, at the cost of a Context reinitialise per segment (~30× slower for segments of tens of steps). `false` seeds the driver only: selection and velocity draws are reproducible, the thermostat noise is not. |
+| **`reproducible_md`** | bool | `true` if `seed` | OpenMM: also seed the Langevin noise of the primary Context (at build time) and of the pooled Contexts (once, at construction; no per-segment Context rebuild, so seeded runs are as fast as unseeded ones). Each Context's seed is derived from `(seed, context index)` via `numpy.random.SeedSequence`, so neighbouring master seeds give unrelated streams. Thermostat noise is exactly reproducible only with one worker; velocity draws and selection are always seeded. `false` leaves the noise of the primary and the pooled Contexts unseeded. On `restart_from` or a checkpoint resume with the same seed, the Langevin noise streams restart from the beginning (a resumed run is not a bit-exact continuation of the interrupted one). |
 | **`profile`** | `discovery` \| `sampling` | none | **v0.2.0** — goal preset; fills defaults below explicit keys. |
 | `tau1_workers` | int | — | Legacy alias for `workers_per_device`. |
 | **`scheme`** | `parallel` \| `serial` | `parallel` | Trial scheme, see below. |
 | **`serial`** | mapping | — | Options of the serial scheme, see below. |
+
+> **Frame spacing.** With `trajectory_dt`/`save_freq` the saved frames are on a uniform grid only for an uninterrupted run. A stop/resume (`stop_signal`, `restart_from`) and the always-saved final frame (written even when `max_cycle` is not a multiple of `save_freq`) produce off-grid frames, so the time stamps written from a uniform `dt` are not exact for those frames.
+
+### Final state and restart file
+
+Every run writes its final anchor state to a restart file in the output directory
+(`output.restart`; set it empty/`false` to disable): `restart.xml` (OpenMM XML State
+with positions, velocities and box), `restart.rst7` (AMBER) or `restart.gro` plus
+`restart.cpt` when present (GROMACS). It is refreshed at every flush, so an
+interrupted run leaves a usable one. Start the next run from it with
+`pathgennie.restart_from` (OpenMM) or by pointing the AMBER/GROMACS initial
+structure at it. Note that each cycle's tau1 samplers draw fresh velocities by
+design, so the restarted state's velocities are preserved in the state itself but
+the first swarm re-randomises them.
+
+### Stopping cleanly before walltime (`stop_signal`)
+
+The driver never installs signal handlers. It exposes `PathGennieDriver.request_stop()`
+(or a `threading.Event` passed as `stop_event`), checked between cycles; the run
+completes the current cycle and leaves through the normal final-state path.
+
+The command-line tools install a handler only if `pathgennie.stop_signal` is set (default
+`null`, no handler). The handler just sets that flag; further signals while the run is
+finishing are ignored. If the signal already has a handler (or is ignored, or is
+handled outside Python) it is left alone and a warning is printed. After the final
+outputs are written the process exits with `128 + signum` and a downstream stage is
+skipped, **but only if the run was actually cut short** (`driver.stopped_early`). A
+signal that arrives during the last cycle, or the cycle that converges, finds nothing
+left to stop: the run completes normally, the downstream stage runs and the exit status
+is 0. If the signal comes before the first cycle completes, no trajectory is written
+(there are no frames), `metrics.csv` has only its header, and the exit status
+is still `128 + signum`. When HDF5 storage (`checkpoint_path`) is set, a run cut short
+also writes a checkpoint at its last completed cycle, so a resume does not repeat
+cycles.
+
+Library use: the commands above are the only place a handler is installed, but
+`pathgennie.core.stopsignal.run_with_stop_signal` (used by the three commands
+above) raises `SystemExit(128 + signum)` after a signal stop, so a caller
+that sets `stop_signal` and calls the backend's `run()` from Python must be prepared to
+catch `SystemExit`. `PathGennieDriver.run()` itself never raises it; use `request_stop()`
+and check `driver.stopped_early`.
+
+With Slurm, `--signal=B:...` delivers the signal to the batch shell only (not to the
+job's other processes), so the script has to forward it to PathGennie. Do **not**
+signal the whole process group instead (e.g. plain `--signal=USR1@600` without `B:`,
+which signals every step, or `kill -TERM -- -$pgid`): the MD children that PathGennie
+launches (`gmx mdrun`, `pmemd`, ...) would receive the signal too and die mid-segment,
+failing the in-flight cycle instead of letting it finish. Forward to the PathGennie
+PID only (the grace window is yours to choose):
+
+```bash
+#SBATCH --signal=B:USR1@600      # USR1 to the batch script 600 s before walltime
+pathgennie-openmm --case . &    # stop_signal: USR1 in input.yaml
+pid=$!; trap 'kill -USR1 $pid' USR1
+while kill -0 $pid 2>/dev/null; do wait $pid; done; wait $pid
+```
+
+(or `--signal=B:TERM@600` with `stop_signal: TERM`). The stop happens at a cycle
+boundary, so the swarm segments (`ThreadPoolExecutor` tasks) and the tau2 run of the
+current cycle in flight must **finish first**; choose a grace window longer than one
+cycle plus the final writes.
 
 ### Trial scheme: `parallel` or `serial`
 

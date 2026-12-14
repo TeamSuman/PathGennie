@@ -38,7 +38,9 @@ def _engine(**kw):
 
 
 def test_run_until_stops_on_threshold():
-    eng, h0 = _engine()
+    # Seeded integrator: with an unseeded one the walker can stay below the
+    # threshold for all 5000 steps in a few % of runs (flaky in CI).
+    eng, h0 = _engine(integ_seed=7)
     thr = 0.5  # Angstrom; thermal sigma = sqrt(kT/k) ~ 0.5 nm, so reached quickly
     stop = lambda c: c[0, 0] > thr  # noqa: E731
     h, steps, stopped, sub = eng.run_until(h0, 5000, stop, check_every=7, seed=3)

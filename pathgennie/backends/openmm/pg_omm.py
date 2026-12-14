@@ -100,8 +100,8 @@ class PathGennieMD:
         self.save_subframes = bool(save_subframes)
         self.driver_options = dict(driver_options or {})
         # None -> reproducible exactly when seeded (previous behaviour). False with a
-        # seed: the driver (selection, velocity seeds) is seeded but the Langevin noise
-        # stream is not, which avoids a Context reinitialise per segment.
+        # seed: the driver (selection, velocity seeds) is seeded but the pooled
+        # Contexts' Langevin noise streams are not.
         self.reproducible_md = (seed is not None) if reproducible_md is None else bool(reproducible_md)
         self.subframe_stride = max(1, int(subframe_stride))
         self.checkpoint_freq = max(0, int(checkpoint_freq))
@@ -118,6 +118,7 @@ class PathGennieMD:
         collect_seeds: bool = False,
         checkpoint_path: Optional[str] = None,
         checkpoint_freq: Optional[int] = None,
+        restart_state=None,
     ):
         # GPU saturation: a pool of concurrent Contexts per device, sized from
         # workers_per_device (an int, or "auto" -> cores capped by free GPU memory).
@@ -126,12 +127,18 @@ class PathGennieMD:
             self.sim, self.temperature,
             n_workers=n_workers, device=self.device, devices=self.devices,
             verbose=verbosity >= 1,
-            # A seeded case wants reproducibility, which on a stochastic integrator
-            # costs a Context reinitialise per segment. Unseeded runs skip it.
+            # A seeded case seeds the thermostat of each pooled Context once, at
+            # construction; no Context is rebuilt per segment.
             reproducible=self.reproducible_md,
+            seed=self.seed,
         )
         self.engine = engine  # exposed so a downstream stage can reuse it
-        initial_handle = engine.create_state(initial_pos)
+        if restart_state is not None:
+            # Chained run: positions, velocities and box exactly as the previous
+            # run's restart file recorded them (initial_pos is ignored).
+            initial_handle = engine.load_state(restart_state)
+        else:
+            initial_handle = engine.create_state(initial_pos)
         start_cv = np.asarray(call_with_box(self.proj_fn, frame_coords(engine, initial_handle), **self.proj_args))
 
         if self.mode == "escape":
@@ -164,7 +171,7 @@ class PathGennieMD:
         else:
             executor = SerialExecutor(device=self.device)
         self.executor = executor  # exposed so a downstream stage can reuse the pool
-        driver = PathGennieDriver(
+        driver = self.driver = PathGennieDriver(  # kept so callers can read driver.stopped_early
             engine, progress, convergence,
             executor=executor,
             sigma=self.sigma, seed=self.seed, verbosity=verbosity,

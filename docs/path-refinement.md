@@ -20,8 +20,12 @@ principal-curve consensus, using [path collective variables](path-cv.md) (`s`,
 
 Each outer iteration:
 
-1. **Explore** — launch several short PathGennie trajectories seeded along the
-   current path (staying near it in `(s, z)` space).
+1. **Explore** — launch several PathGennie walkers, each starting from the
+   reactant end of the current path (`current_path[0]`), that advance along the
+   path CV `s` while staying near the path in `(s, z)` space. Each walker
+   re-crosses the barrier on its own, so one walker costs roughly one
+   first-generation path; use the optional `max_total_evals` /
+   `max_walker_evals` / `stall_steps` settings to bound the cost.
 2. **Smooth** — fit a `PrincipalCurve` / neural `t → x` map to the pooled
    trajectories to get a consensus path.
 3. **Refine** — replace the path with the consensus and repeat until it stops

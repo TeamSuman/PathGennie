@@ -208,6 +208,16 @@ class CoreAmberEngine:
             raise ValueError(f"AMBER segment produced non-finite coordinates: {handle}")
         return coords
 
+    def write_restart(self, handle, path) -> None:
+        """Copy the handle's rst7 (positions, velocities, box) to ``path`` atomically."""
+        import os
+
+        dst = Path(path)
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        tmp = dst.with_name(dst.name + ".tmp")
+        tmp.write_bytes(Path(handle).read_bytes())
+        os.replace(tmp, dst)
+
     def release(self, handle):
         path = Path(handle)
         stem = path.with_suffix("")
