@@ -28,7 +28,7 @@ from pathgennie.backends.amber.utils import atomic_write, make_output_flusher, r
 from pathgennie.core.box import FrameCoords, call_with_box
 from pathgennie.core.cyclelog import build_cycle_logger
 from pathgennie.core.stopsignal import run_with_stop_signal, stop_on_signal
-from pathgennie.core.driver import PathGennieDriver, output_options, scheme_options
+from pathgennie.core.driver import PathGennieDriver, output_options, scheme_options, selection_options
 from pathgennie.core.parallel import ThreadDevicePool, resolve_cuda_visible_device
 from pathgennie.core.progress import DEFAULT_ESCAPE_METRIC, EscapeMetric, TargetMetric
 from pathgennie.core.strategy import resolve_profile
@@ -512,6 +512,7 @@ def _run(case_dir: Path, config_name: str, stop, stack) -> None:
         subframe_stride=pg_cfg.get("subframe_stride", 1),
         checkpoint_freq=pg_cfg.get("checkpoint_freq", 0),
         **scheme_options(pg_cfg),
+        **selection_options(pg_cfg),
         **output_options(
             pg_cfg, restart_path=restart_path, stop_event=stop.event,
             flush_fn=make_output_flusher(trajectory_path, metrics_path, topology_info,

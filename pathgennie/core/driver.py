@@ -17,7 +17,13 @@ selection/anchor logic here is untouched by the degree of parallelism.
 Two trial schemes (``scheme``):
 
 ``parallel`` (default, the scheme above)
-    ``N`` samplers per cycle, one drawn by softmax over their metrics.
+    ``N`` samplers per cycle, one drawn by softmax over their metrics
+    (``selection="softmax"``). With ``selection="first_accept"`` the samplers are
+    taken in index order and the first that beats the anchor is extended; if none
+    of ``max_trial`` does, one unbiased ``tau1 + tau2`` segment from the anchor is
+    the candidate (the rule of the PathGennie papers). It differs from the serial
+    scheme below in its fallback, in drawing all seeds up front and in logging to
+    ``trial_log``; the two were developed on separate branches and are both kept.
 ``serial`` (probe until accepted; the original PathGennie 0.0.0 scheme)
     samplers are run one after another from the anchor, each with fresh
     velocities, until one beats the acceptance threshold; that one is committed.
@@ -54,8 +60,11 @@ Correctness fixes relative to the original backends:
 
 from __future__ import annotations
 
+import json
+import os
 import threading
 import time
+import warnings
 from dataclasses import dataclass
 from typing import Callable, List, Optional
 
@@ -63,11 +72,12 @@ import numpy as np
 
 from .box import FrameCoords, call_with_box, create_handle, frame_coords
 from .engine import Engine, Handle
+from .memory import SelectionMemory
 from .parallel import ParallelExecutor, SerialExecutor
 from .progress import ProgressVariable
 from .selection import selection_probs
 
-__all__ = ["PathGennieDriver", "TrialResult", "scheme_options", "output_options"]
+__all__ = ["PathGennieDriver", "TrialResult", "scheme_options", "selection_options", "output_options"]
 
 
 def scheme_options(pg_cfg: dict) -> dict:
@@ -99,6 +109,20 @@ def scheme_options(pg_cfg: dict) -> dict:
             min_gain=float(ser.get("min_gain", 0.0)),
         )
     return opts
+
+
+def selection_options(pg_cfg: dict) -> dict:
+    """Driver keyword arguments for the selection rule of the parallel scheme, from the ``pathgennie:`` block.
+
+    ::
+
+        selection: first_accept     # softmax (default) | first_accept
+        accept_batch: 12            # first_accept: samplers run at a time (0 = all max_trial)
+        runner_velocities: continue # continue (default) | fresh
+        trial_log: trials.jsonl     # one JSON line per cycle (appended to)
+    """
+    return dict(selection=pg_cfg.get("selection") or "softmax", accept_batch=int(pg_cfg.get("accept_batch") or 0),
+                runner_velocities=pg_cfg.get("runner_velocities") or "continue", trial_log=pg_cfg.get("trial_log"))
 
 
 def output_options(pg_cfg: dict, restart_path=None, flush_fn=None, stop_event=None) -> dict:
@@ -178,7 +202,24 @@ class PathGennieDriver:
         restart_path: Optional[str] = None,
         flush_interval_s: float = 900.0,
         stop_event: Optional[threading.Event] = None,
+        selection: str = "softmax",
+        accept_batch: int = 0,
+        trial_log: Optional[str] = None,
+        memory: Optional[SelectionMemory] = None,
+        runner_velocities: str = "continue",
     ):
+        # selection="first_accept" is the rule the PathGennie papers describe (JCTC 2025; JCTC 2026 §2.1): samplers
+        # are drawn in order and the first that advances the metric beyond the anchor's is accepted and extended by
+        # tau2; if none of max_trial does, an unbiased tau1+tau2 fallback from the anchor becomes the candidate.
+        # Samplers run in parallel batches of accept_batch (0 = all max_trial at once); within a batch the
+        # lowest-index advancing sampler wins, so the outcome is the sequential rule's, and every sampler run in a
+        # batch is counted as spent. Added 25 Oct 2026 for the protocol ablation (phase1/ablation_F_MeCl.md).
+        if selection not in ("softmax", "first_accept"):
+            raise ValueError(f"selection must be 'softmax' or 'first_accept', not {selection!r}")
+        if scheme == "serial" and selection != "softmax":
+            raise ValueError("selection='first_accept' belongs to scheme='parallel'; scheme='serial' has its own rule")
+        if scheme == "serial" and memory is not None:
+            raise ValueError("memory is supported with scheme='parallel' only")
         if save_at not in ("start", "end", "final"):
             raise ValueError(f"save_at must be 'start', 'end' or 'final', not {save_at!r}")
         if scheme not in ("parallel", "serial"):
@@ -231,6 +272,27 @@ class PathGennieDriver:
         # signal handlers; see pathgennie.core.stopsignal for the CLI opt-in.
         self._stop_event = stop_event if stop_event is not None else threading.Event()
         self.stopped_early = False
+        self.selection = selection
+        self.accept_batch = max(0, int(accept_batch))
+        # trial_log: path of a JSON-lines file, one line per cycle with the metric of every sampler run, which
+        # one was taken, and the metric after tau2. It gives acceptance, gain and the gain kept after relaxation
+        # per cycle (phaseX/TUNING_STRATEGY.md, 18 Nov 2026). Appended to, so a resumed run continues the file.
+        # (cycle_logger is the newer, richer log; trial_log is kept for the existing analysis scripts.) With
+        # scheme="serial" only the kept probes (the accepted one and the best) are listed in "trial_metrics",
+        # while "n_tried" counts every probe; "chosen" always indexes "trial_metrics".
+        self.trial_log = str(trial_log) if trial_log else None
+        # memory: optional SelectionMemory (core/memory.py, 28 Nov 2026). The softmax metric of a trial becomes
+        # metric - weight * ln(1 + n), n = committed anchors in the trial end's cell; the start and every committed
+        # anchor are added. Softmax only: first-accept compares with the anchor's metric, which memory would change.
+        if memory is not None and selection != "softmax":
+            raise ValueError("memory is supported with selection='softmax' only")
+        self.memory = memory
+        # runner_velocities (29 Nov 2026, phaseX/TS8): "continue" (default, the PathGennie rule) runs the tau2 runner
+        # with the chosen sampler's velocities; "fresh" redraws Maxwell-Boltzmann velocities at the sampler's end
+        # coordinates, so the selected sampler's momentum is not carried into the commit. Seeds are drawn as before.
+        if runner_velocities not in ("continue", "fresh"):
+            raise ValueError(f"runner_velocities must be 'continue' or 'fresh', not {runner_velocities!r}")
+        self.runner_velocities = runner_velocities
 
     def request_stop(self) -> None:
         """Ask the run to stop cleanly: the current cycle completes, then the run
@@ -248,6 +310,37 @@ class PathGennieDriver:
     def _evaluate(self, coords: np.ndarray, cycle: Optional[int] = None):
         cv = np.asarray(self.progress.project(coords, cycle=cycle), dtype=float)
         return cv, float(self.progress.metric(cv))
+
+    def _restore_memory(self, checkpoint_path, cycle: int, trajectory) -> bool:
+        """Restore the selection memory on resume. The counts are in ``<checkpoint>.memory.json``, written with every
+        checkpoint. Without a side file of the same cycle they are rebuilt from the saved frames, which is only an
+        approximation (the start is missing, frames exist every save_freq cycles only, and subframes count too)."""
+        side = f"{checkpoint_path}.memory.json"
+        if os.path.exists(side):
+            try:
+                with open(side) as fh:
+                    state = json.load(fh)
+            except (OSError, ValueError):                              # unreadable or truncated: rebuild below
+                state = {}
+            if int(state.get("cycle", -1)) == int(cycle):
+                self.memory.load_state(state)                          # raises on another cell or weight
+                return True
+        for frame in trajectory:
+            self.memory.add(frame)
+        warnings.warn(
+            f"Resuming with a selection memory but without its side file for cycle {cycle} ({side}): the counts were "
+            f"rebuilt from the {len(trajectory)} saved frames. They miss the start structure and unsaved cycles, and "
+            "count subframes, so the penalties differ from an uninterrupted run.",
+            RuntimeWarning, stacklevel=3,
+        )
+        return True
+
+    def _save_memory(self, checkpoint_path, cycle: int) -> None:
+        """Write the memory counts beside the checkpoint (whole file, then renamed: never half a file)."""
+        side = f"{checkpoint_path}.memory.json"
+        with open(side + ".tmp", "w") as fh:
+            json.dump({"cycle": int(cycle), **self.memory.state()}, fh)
+        os.replace(side + ".tmp", side)
 
     def run(
         self,
@@ -274,8 +367,21 @@ class PathGennieDriver:
         (e.g. Weighted Ensemble). Default behaviour and the 2-tuple return are
         unchanged.
         """
+        # tau2 should not exceed tau1. tau1 is the exploratory push across the barrier
+        # (fresh velocities, best of max_trial kept); tau2 is the relaxation that follows
+        # with velocities continued. Relaxing for longer than you pushed lets the downward
+        # fall cancel the progress just made. Checked here rather than per-backend so no
+        # YAML config can violate it silently in any of them.
+        if int(tau2) > int(tau1):
+            warnings.warn(
+                f"tau2_steps ({tau2}) exceeds tau1_steps ({tau1}): the relaxation segment is "
+                "longer than the exploratory push, which can cancel progress. This was a hard "
+                "error; it is a warning while the tau2 scan tests whether the rule holds.",
+                RuntimeWarning, stacklevel=2,
+            )
         ckpt_freq = self.checkpoint_freq if checkpoint_freq is None else max(0, int(checkpoint_freq))
         start_cycle = 0
+        resumed_memory = False
 
         trajectory: List[np.ndarray] = []
         metric_history: List[float] = []
@@ -298,6 +404,8 @@ class PathGennieDriver:
                     trajectory = list(ckpt["trajectory"])
                 if len(ckpt["metric_history"]) > 0:
                     metric_history = list(ckpt["metric_history"])
+                if self.memory is not None:
+                    resumed_memory = self._restore_memory(checkpoint_path, ckpt["cycle"], trajectory)
                 if self.verbosity:
                     print(f"Resuming from checkpoint at cycle {start_cycle} (loaded {len(trajectory)} frames)")
             else:
@@ -310,6 +418,8 @@ class PathGennieDriver:
             anchor_coords = frame_coords(self.engine, anchor)
             anchor_cv, anchor_metric = self._evaluate(anchor_coords, cycle=0)
             storage = None
+        if self.memory is not None and not resumed_memory:
+            self.memory.add(anchor_coords)
 
         # A per-frame "box" dataset, aligned with "trajectory", when the engine
         # reports a box. Subframes have no box of their own; they get NaN rows so
@@ -405,6 +515,10 @@ class PathGennieDriver:
             if not trials:
                 raise all_failed(max_trial)
             metrics = np.array([t.metric for t in trials], dtype=float)
+            penalties = None
+            if self.memory is not None:
+                penalties = [float(self.memory.penalty(t.coords)) for t in trials]
+                metrics = metrics - np.asarray(penalties, dtype=float)
             # Same draw as softmax_select (one rng.choice), so seeded runs are unchanged.
             probs = selection_probs(metrics, self.sigma)
             chosen_idx = int(self.rng.choice(probs.size, p=probs))
@@ -413,7 +527,40 @@ class PathGennieDriver:
                               chosen=(t is not None and t.index == trials[chosen_idx].index))
                     for i, t in enumerate(all_trials)]
             info = dict(n_trials=max_trial, n_failed=max_trial - len(trials), threshold=np.nan,
-                        chosen_prob=float(probs[chosen_idx]), accepted=True, censored=False)
+                        chosen_prob=float(probs[chosen_idx]), accepted=True, censored=False,
+                        fallback=False, penalties=penalties)
+            return trials, chosen_idx, rows, info
+
+        def first_accept_swarm():
+            """Samplers in index order, in batches of ``accept_batch``; the first that beats the anchor is chosen.
+
+            Returns ``chosen_idx=None`` with ``info["fallback"]=True`` when none of ``max_trial`` advanced: the
+            caller then runs the unbiased tau1 + tau2 fallback. Every sampler of a started batch counts as spent.
+            """
+            cycle_seeds[:] = [self._seed() for _ in range(max_trial)]      # all up front, as in the softmax swarm
+            trials, chosen_idx, n_bad, n_tried, rows = [], None, 0, 0, []
+            step = self.accept_batch or max_trial
+            for b, lo in enumerate(range(0, max_trial, step)):
+                idx = list(range(lo, min(lo + step, max_trial)))
+                results = self.executor.map(worker, idx)
+                n_tried += len(idx)
+                for t_idx, t in zip(idx, results):                     # map preserves order: lowest index first
+                    after = chosen_idx is not None
+                    if t is None:
+                        n_bad += 1
+                        rows.append(trial_row(t_idx, None, b, after=after))
+                        continue
+                    trials.append(t)
+                    hit = (not after) and t.metric > anchor_metric
+                    if hit:
+                        chosen_idx = len(trials) - 1
+                    rows.append(trial_row(t_idx, t, b, chosen=hit, after=after))
+                if chosen_idx is not None:
+                    break
+            if not trials:
+                raise all_failed(n_tried)
+            info = dict(n_trials=n_tried, n_failed=n_bad, threshold=anchor_metric, chosen_prob=np.nan,
+                        accepted=chosen_idx is not None, censored=False, fallback=chosen_idx is None, penalties=None)
             return trials, chosen_idx, rows, info
 
         def serial_swarm(threshold: float):
@@ -473,7 +620,7 @@ class PathGennieDriver:
                 trials.append(best)
             chosen_idx = None if chosen is None else next(i for i, t in enumerate(trials) if t is chosen)
             info = dict(n_trials=n_eval, n_failed=n_failed, threshold=threshold, chosen_prob=np.nan,
-                        accepted=not censored, censored=censored)
+                        accepted=not censored, censored=censored, fallback=False, penalties=None)
             return trials, chosen_idx, rows, info
 
         eff_flush = 100 if self.flush_freq is None else self.flush_freq
@@ -529,6 +676,8 @@ class PathGennieDriver:
                         anchor_metric=anchor_metric,
                         metric_history=metric_history,
                     )
+                    if self.memory is not None:
+                        self._save_memory(checkpoint_path, last_cycle_done)
                 except Exception as exc:  # noqa: BLE001
                     warn("writing the final checkpoint", exc)
             if do_flush:
@@ -573,7 +722,9 @@ class PathGennieDriver:
                     break
                 previous_anchor = anchor
 
-                if self.scheme == "parallel":
+                if self.scheme == "parallel" and self.selection == "first_accept":
+                    trials, chosen_idx, trial_rows, info = first_accept_swarm()
+                elif self.scheme == "parallel":
                     trials, chosen_idx, trial_rows, info = parallel_swarm()
                 else:
                     threshold = record if self.accept == "record" else anchor_metric
@@ -581,8 +732,56 @@ class PathGennieDriver:
                     n_censored += int(info["censored"])
                 n_quarantined += info["n_failed"]
                 tau2_metric = np.nan
+                fallback = info["fallback"]
+                tau2_failed = False
+                tau2_handle = None
 
-                if chosen_idx is None:
+                if fallback:
+                    # first-accept fallback: no sampler advanced, so one unbiased tau1 + tau2 segment from the
+                    # anchor supplies the candidate (kept or rejected below like any other).
+                    chosen = None
+                    tau2_device = self.executor.devices[0]
+                    tau2_seed = self._seed()
+                    fb_clone = self.engine.clone_anchor(anchor)
+                    try:
+                        tau2_handle = self.engine.run_segment(
+                            fb_clone, tau1 + tau2, randomize_velocities=True,
+                            seed=tau2_seed, device=tau2_device,
+                        )
+                        if tau2_handle != fb_clone:
+                            self.engine.release(fb_clone)
+                            fb_clone = None                      # released: the except below must not do it again
+                        tau2_coords = frame_coords(self.engine, tau2_handle)
+                        tau2_cv, tau2_metric = self._evaluate(tau2_coords, cycle=cycle)
+                        cand_handle, cand_coords, cand_cv, cand_metric = (
+                            tau2_handle, tau2_coords, tau2_cv, tau2_metric,
+                        )
+                    except Exception as exc:  # noqa: BLE001 - one fallback, not the run
+                        for stray in ((tau2_handle,) if fb_clone is None or fb_clone == tau2_handle else (tau2_handle, fb_clone)):
+                            if stray is not None:
+                                try:
+                                    self.engine.release(stray)
+                                except Exception:  # noqa: BLE001 - already failing
+                                    pass
+                        tau2_handle = None
+                        tau2_failed = True
+                        tau2_metric = np.nan
+                        n_quarantined += 1
+                        if self.verbosity:
+                            print(f"Cycle {cycle}: fallback quarantined ({type(exc).__name__}: {exc}); anchor kept")
+                        cand_handle, cand_coords, cand_cv, cand_metric = (
+                            previous_anchor, anchor_coords, anchor_cv, anchor_metric,
+                        )
+                    if cand_handle != previous_anchor and self.reject_worse_anchor and cand_metric < anchor_metric:
+                        self.engine.release(cand_handle)
+                        cand_handle, cand_coords, cand_cv, cand_metric = (
+                            previous_anchor, anchor_coords, anchor_cv, anchor_metric,
+                        )
+                    new_anchor, coords, cv, metric = cand_handle, cand_coords, cand_cv, cand_metric
+                    for trial in trials:
+                        self.engine.release(trial.handle)
+                    need_replay = self.save_subframes and self.save_at != "final" and new_anchor != previous_anchor
+                elif chosen_idx is None:
                     # Serial scheme, max_try reached, on_max_try="stay": keep the anchor.
                     for trial in trials:
                         self.engine.release(trial.handle)
@@ -606,7 +805,7 @@ class PathGennieDriver:
                     tau2_handle = None
                     try:
                         tau2_handle = self.engine.run_segment(
-                            chosen.handle, tau2, randomize_velocities=False,
+                            chosen.handle, tau2, randomize_velocities=self.runner_velocities == "fresh",
                             seed=tau2_seed, device=tau2_device,
                         )
                         tau2_coords = frame_coords(self.engine, tau2_handle)
@@ -676,7 +875,24 @@ class PathGennieDriver:
                         accepted=info["accepted"], censored=info["censored"],
                     ), coords=coords)
 
+                if self.trial_log:
+                    took_runner = chosen is not None and not tau2_failed
+                    with open(self.trial_log, "a") as fh:
+                        fh.write(json.dumps({
+                            "cycle": cycle, "tau1": int(tau1), "tau2": int(tau2),
+                            "anchor_metric": float(anchor_metric),
+                            "trial_metrics": [float(t.metric) for t in trials],
+                            "n_tried": int(info["n_trials"]), "fallback": bool(fallback),
+                            "chosen": None if chosen is None else int(chosen_idx),
+                            "sampler_metric": None if chosen is None else float(chosen.metric),
+                            "runner_metric": float(tau2_metric) if took_runner else None,
+                            "metric": float(metric),
+                            **({"penalties": info["penalties"]} if info["penalties"] is not None else {}),
+                        }) + "\n")
+
                 anchor, anchor_coords, anchor_cv, anchor_metric = new_anchor, coords, cv, metric
+                if self.memory is not None:
+                    self.memory.add(coords)
                 # The committed anchor is valid at every instant: the replaced one is
                 # released only now that ``anchor`` points at its successor (unless the
                 # subframe replay below still needs it).
@@ -703,16 +919,16 @@ class PathGennieDriver:
                     tau2_replay_handle = None
                     try:
                         tau1_result = self.engine.run_segment(
-                            replay_handle, tau1, randomize_velocities=True,
-                            seed=cycle_seeds[chosen.index], device=tau2_device,
+                            replay_handle, (tau1 + tau2) if fallback else tau1, randomize_velocities=True,
+                            seed=tau2_seed if fallback else cycle_seeds[chosen.index], device=tau2_device,
                             save_subframes=True, subframe_stride=self.subframe_stride,
                         )
                         tau1_replay_handle, tau1_subframes = tau1_result
 
                         subframe_blocks = [tau1_subframes]
-                        if new_anchor == tau2_handle:
+                        if new_anchor == tau2_handle and not fallback:
                             tau2_result = self.engine.run_segment(
-                                tau1_replay_handle, tau2, randomize_velocities=False,
+                                tau1_replay_handle, tau2, randomize_velocities=self.runner_velocities == "fresh",
                                 seed=tau2_seed, device=tau2_device,
                                 save_subframes=True, subframe_stride=self.subframe_stride,
                             )
@@ -742,6 +958,8 @@ class PathGennieDriver:
                     if self.scheme == "serial":
                         extra = (f", probes={info['n_trials']}" + (" (censored)" if info["censored"] else "")
                                  + f", record={record:.4f}")
+                    elif self.selection == "first_accept":
+                        extra = f", tried={info['n_trials']}{' fallback' if fallback else ''}"
                     print(f"Cycle {cycle}: metric={metric:.4f}{extra}, CV={cv}")
 
                 if ckpt_freq > 0 and cycle % ckpt_freq == 0 and storage is not None:
@@ -755,6 +973,8 @@ class PathGennieDriver:
                         anchor_metric=anchor_metric,
                         metric_history=metric_history,
                     )
+                    if self.memory is not None:
+                        self._save_memory(checkpoint_path, cycle)
 
                 # Either trigger flushes: every flush_freq completed cycles, or once
                 # flush_interval_s has elapsed (slow cycles). One monotonic() call

@@ -52,10 +52,17 @@ class PathGennieConfig(BaseModel):
 
     # Trial scheme: N parallel samplers + softmax, or serial probing until accepted.
     scheme: Optional[Literal["parallel", "serial"]] = Field(
-        None, description="'parallel' (N samplers, softmax selection; default) or 'serial' "
+        None, description="'parallel' (N samplers; softmax or first-accept selection, see 'selection'; default) or 'serial' "
                           "(probe until one beats the record/anchor, PathGennie 0.0.0)"
     )
     serial: Optional["SerialSchemeConfig"] = Field(None, description="Options of the serial scheme")
+    selection: Optional[Literal["softmax", "first_accept"]] = Field(
+        None, description="Parallel scheme: 'softmax' (default) or 'first_accept' (first sampler that beats the "
+                          "anchor; if none, one unbiased tau1 + tau2 segment)")
+    accept_batch: Optional[int] = Field(None, ge=0, description="first_accept: samplers run at a time (0 = all)")
+    runner_velocities: Optional[Literal["continue", "fresh"]] = Field(
+        None, description="Velocities of the tau2 runner: 'continue' (default) or 'fresh' (redrawn)")
+    trial_log: Optional[str] = Field(None, description="JSON-lines file, one line per cycle (appended to)")
 
     # Mode / metric configuration.
     target_projection: Optional[List[float]] = Field(None, description="Target CV for 'target' mode")

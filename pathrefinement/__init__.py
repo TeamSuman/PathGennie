@@ -13,6 +13,7 @@ import importlib
 
 from .pathcv import PathCV
 from .principal_curve import PrincipalCurve
+from .string import MeanForceString, StringResult, SwarmString
 
 __all__ = [
     "PathRefiner",
@@ -23,6 +24,9 @@ __all__ = [
     "ThreeHolePotential",
     "PathCV",
     "PrincipalCurve",
+    "MeanForceString",
+    "SwarmString",
+    "StringResult",
 ]
 
 # Attribute -> submodule that defines it (imported lazily; each pulls in an

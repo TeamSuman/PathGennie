@@ -19,7 +19,7 @@ import numpy as np
 from pathgennie.core.box import FrameCoords, call_with_box
 from pathgennie.core.cyclelog import build_cycle_logger
 from pathgennie.core.stopsignal import run_with_stop_signal, stop_on_signal
-from pathgennie.core.driver import PathGennieDriver, output_options, scheme_options
+from pathgennie.core.driver import PathGennieDriver, output_options, scheme_options, selection_options
 from pathgennie.core.parallel import ThreadDevicePool
 from pathgennie.core.progress import DEFAULT_ESCAPE_METRIC, EscapeMetric, TargetMetric
 from pathgennie.core.strategy import resolve_profile
@@ -43,8 +43,12 @@ from .utils import (
 )
 
 
-def _run(case_dir: Path, config_name: str, stop, stack) -> None:
-    case_dir = case_dir.resolve()
+def _run(case_dir: Path | str, config_name: str, stop, stack) -> None:
+    # Accept a plain string as well as a Path. Callers naturally write run(".", ...) and
+    # the resulting AttributeError ('str' object has no attribute 'resolve') fires only
+    # after the engine has been constructed, so a QM/MM job can burn its setup before
+    # failing on a path type.
+    case_dir = Path(case_dir).resolve()
     os.chdir(case_dir)
     cfg_model = load_config(case_dir / config_name)
     cfg = cfg_model.model_dump(exclude_none=True)
@@ -145,6 +149,46 @@ def _run(case_dir: Path, config_name: str, stop, stack) -> None:
     # resume, WE seeding) stay valid for solvated systems.
     box = read_rst7_box(initial_restart)
 
+    # The prmtop's %FLAG BOX_DIMENSIONS records the box tleap wrote at SOLVATION time, before
+    # any NPT equilibration. topology_info["box_lengths"] is read from there, and it feeds both
+    # write_native_trajectory() and wrap_frames_pbc(). For an equilibrated system that box is
+    # simply wrong -- on the t-BuCl/Br- system it said 41.55/41.89/46.26 A against a true
+    # 37.50/37.81/41.75 A, so every saved trajectory was labelled ~4 A too large per dimension.
+    #
+    # That is silent and it poisons everything downstream that trusts the file: minimum-image
+    # distances gain spurious sub-Angstrom contacts (32 pairs below 0.3 A on frames that are
+    # actually clean), and sander re-reading the trajectory produces overflowed VDWAALS and
+    # nonsense energies. The dynamics themselves were never affected -- the engine gets the
+    # correct box above and clone_anchor copies restarts verbatim -- but the exported
+    # trajectory was unusable for any periodic analysis.
+    #
+    # The restart is the only source that knows the CURRENT box, so it wins here.
+    if box is not None:
+        b = np.asarray(box, dtype=float).ravel()[:3]
+        if b.shape == (3,) and np.all(b > 0.0):
+            topology_info["box_lengths"] = b
+
+    # Optional per-segment adaptive QM solvent (md.adaptive_qm). Atom numbers in the config are
+    # 1-based, like every other atom number an Amber user writes; residues are 1-based too.
+    qm_region, qm_log = None, None
+    adaptive_cfg = md_cfg.get("adaptive_qm")
+    if adaptive_cfg:
+        from .adaptive_qm import AdaptiveQMRegion
+        qm_region = AdaptiveQMRegion.from_topology(
+            topology_info,
+            core_residues=[int(r) for r in adaptive_cfg["core_residues"]],
+            centre_atoms=[int(a) - 1 for a in adaptive_cfg["centre_atoms"]],
+            n_solvent=int(adaptive_cfg["n_solvent"]),
+            solvent_resname=adaptive_cfg.get("solvent_resname", "WAT"),
+            hysteresis=float(adaptive_cfg.get("hysteresis", 0.3)),
+            guard_cutoff=float(adaptive_cfg.get("guard_cutoff", 1.3)),
+        )
+        if adaptive_cfg.get("log", True):
+            qm_log = output_dir / "qm_selection.log"
+        first = qm_region.select(read_rst7_coords(initial_restart), box=box)
+        print(f"Adaptive QM: {len(first)} residues / {qm_region.n_atoms(first)} atoms "
+              f"at the start ({qm_region.mask(first)})")
+
     engine = CoreAmberEngine(
         topology=topology,
         executable=executable,
@@ -155,6 +199,8 @@ def _run(case_dir: Path, config_name: str, stop, stack) -> None:
         extra_mdin_text=extra_mdin_text,
         command_prefix=command_prefix,
         env_overrides=env_overrides,
+        qm_region=qm_region,
+        qm_selection_log=qm_log,
     )
 
     # Device pool: `devices` lists GPU indices; falls back to legacy tau1_workers.
@@ -211,6 +257,7 @@ def _run(case_dir: Path, config_name: str, stop, stack) -> None:
         save_subframes=pg_cfg.get("save_subframes", False),
         subframe_stride=pg_cfg.get("subframe_stride", 1),
         checkpoint_freq=pg_cfg.get("checkpoint_freq", 0),
+        **selection_options(pg_cfg),
         **scheme_options(pg_cfg),
         **output_options(
             pg_cfg, restart_path=restart_path, stop_event=stop.event,
@@ -242,6 +289,8 @@ def _run(case_dir: Path, config_name: str, stop, stack) -> None:
     else:
         traj, metrics = result
 
+    # Metrics first, so they survive any trajectory problem.
+    atomic_write(metrics_path, lambda t: write_metrics_csv(t, metrics))
     # A stop before the first cycle completed leaves no frames to write.
     if len(traj) > 0:
         if wrap_pbc:
@@ -250,7 +299,6 @@ def _run(case_dir: Path, config_name: str, stop, stack) -> None:
                      lambda t: write_trajectory(t, topology_info, traj, dt=trajectory_dt))
     else:
         print("No cycle completed: no trajectory written")
-    atomic_write(metrics_path, lambda t: write_metrics_csv(t, metrics))
 
     # Optional downstream enhanced-sampling stage (uses scratch, so before cleanup).
     if downstream and stop.cut_short:
@@ -274,7 +322,7 @@ def _run(case_dir: Path, config_name: str, stop, stack) -> None:
     print(f"Metrics: {metrics_path}")
 
 
-def run(case_dir: Path, config_name: str = "input.yaml") -> None:
+def run(case_dir: Path | str, config_name: str = "input.yaml") -> None:
     run_with_stop_signal(_run, case_dir, config_name)
 
 

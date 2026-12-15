@@ -30,7 +30,7 @@ from openmm.app import PME, AmberInpcrdFile, AmberPrmtopFile, HBonds, Simulation
 
 from pathgennie.core.cyclelog import build_cycle_logger
 from pathgennie.core.stopsignal import run_with_stop_signal, stop_on_signal
-from pathgennie.core.driver import check_restart_from, output_options, scheme_options
+from pathgennie.core.driver import check_restart_from, output_options, scheme_options, selection_options
 from pathgennie.core.box import FrameCoords, call_with_box
 from pathgennie.backends.amber.utils import (
     enrich_args,
@@ -342,6 +342,7 @@ def _run(case_dir: Path, config_name: str, stop, stack) -> None:
         reproducible_md=pg_cfg.get("reproducible_md"),
         driver_options=dict(
             **scheme_options(pg_cfg),
+            **selection_options(pg_cfg),
             **output_options(
                 pg_cfg, restart_path=restart_path, stop_event=stop.event,
                 flush_fn=make_output_flusher(trajectory_path, metrics_path, topology_info,
