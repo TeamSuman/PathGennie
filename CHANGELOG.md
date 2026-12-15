@@ -77,6 +77,23 @@ follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Deferred: F5 (throttling the flush cost) is not part of this change.
 
 ### Fixed
+- **Fixes ported from `feat/foldswitch-search`**, applied on the merged `qmmm` + `main` code:
+  - Native trajectories (`.dcd`/`.xtc`) record the real triclinic unit cell instead of an orthorhombic `box_lengths`
+    + 90/90/90 cell; `read_topology_info` also returns `box_vectors` (`6a333d6`). The Amber prmtop reader no longer
+    drops `beta` from `BOX_DIMENSIONS` (truncated octahedra get `box_vectors`), and `unitcell_dimensions` rejects
+    zero-volume or non-finite cells (falls back to `box_lengths`) and uses `core.box.lengths_angles`.
+  - RRT expansion quarantines non-finite values (re-implemented on the reworked `search/rrt.py`). Swarm trials whose
+    CV is NaN/Inf are released and excluded before the softmax selection. A `tau2` runner whose CV, `x_fn` vector or
+    coordinates are non-finite is released and never stored, so NaN cannot reach the nearest-neighbour arrays.
+    `extend()` then returns `None` (force calls still counted, no step recorded); `connect()`, `build()` and
+    `rrt_connect()` treat that as a stall or skipped iteration. A `RuntimeError` is raised only after
+    `max_consecutive_diverged` (default 10, `None` = never) such expansions in a row. Counts are in
+    `RRTResult.n_diverged`. Handles are released exactly once on the normal and quarantine paths and when `cv_fn` or the runner raises; with a real parallel executor, sibling segments already finished inside `executor.map` may not be released if another worker raises.
+    `tau2` is charged only when the runner actually runs. A non-finite tree root raises `ValueError` and releases
+    its handle (`rrt_connect` also releases the start root if the goal root is rejected).
+  - Amber box handling: the restart (`rst7`) box overrides the stale solvation-time prmtop box, including its angles;
+    `alpha = gamma = beta` is applied only to truncated octahedra (`IFBOX == 2`), other cells keep `box_vectors =
+    None` unless the restart supplies angles. `POINTERS` is parsed as fixed-width `10I8` fields.
 - **Seeding and robustness review fixes.** The OpenMM CLI now seeds the primary
   Langevin integrator (`build_simulation(seed=...)`) when `reproducible_md` is on and a
   seed is given, so a one-worker run is reproducible. Every Context seed (primary and
